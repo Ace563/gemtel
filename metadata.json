@@ -1,0 +1,8 @@
+{
+  "name": "TeleMarket AI - Telegram Financial Message Collector & Daily Gemini Analyzer",
+  "description": "سیستم پیشرفته کالکتور پیام‌های تلگرام در حوزه سهام و بازارهای مالی با تحلیل لحظه‌ای و گزارش‌های روزانه جامع جمینای",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

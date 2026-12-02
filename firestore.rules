@@ -1,0 +1,659 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net: Default-deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Boot connection check document (/test/connection)
+    match /test/{docId} {
+      allow get: if isValidId(docId) && docId == 'connection';
+      allow list, create, update, delete: if false;
+    }
+
+    // Global Hardened Primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function parentUserExists(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId));
+    }
+
+    // Validation Blueprint: UserProfile
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 && data.uid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.uid == request.auth.uid
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: TrackedChannel
+    function isValidTrackedChannel(data) {
+      return data.keys().hasAll(['id', 'ownerId', 'username', 'title', 'category', 'enabled', 'messagesCount', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'username', 'title', 'category', 'description', 'enabled', 'messagesCount', 'status', 'errorMessage', 'lastFetchedAt', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128 && data.id.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId == request.auth.uid
+        && data.username is string && data.username.size() >= 5 && data.username.size() <= 68 && data.username.matches('^@[a-zA-Z0-9_]{4,64}$')
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && data.category is string && data.category.size() <= 32 && (data.category in ['BOURSE', 'GOLD_CURRENCY', 'POLITICAL_MACRO', 'COMMODITIES'])
+        && (!('description' in data) || (data.description is string && data.description.size() <= 500))
+        && data.enabled is bool
+        && data.messagesCount is int && data.messagesCount >= 0 && data.messagesCount <= 1000000
+        && data.status is string && data.status.size() <= 16 && (data.status in ['idle', 'syncing', 'success', 'error'])
+        && (!('errorMessage' in data) || (data.errorMessage is string && data.errorMessage.size() <= 500))
+        && (!('lastFetchedAt' in data) || (data.lastFetchedAt is string && data.lastFetchedAt.size() <= 64))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: TelegramMessage
+    function isValidTelegramMessage(data) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'sourceId', 'channelUsername', 'channelTitle',
+          'externalMessageId', 'text', 'publishedAt', 'fetchedAt',
+          'postUrl', 'contentHash', 'sourceType', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'sourceId', 'channelUsername', 'channelTitle',
+          'externalMessageId', 'text', 'publishedAt', 'fetchedAt',
+          'postUrl', 'contentHash', 'sourceType',
+          'analysisSentiment', 'analysisScore', 'analysisCategory',
+          'analysisSummary', 'analysisSignal', 'analysisRiskLevel',
+          'analysisIndustryFocus', 'analyzedAt', 'analysisDetailsJson',
+          'mediaType', 'views',
+          'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128 && data.id.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId == request.auth.uid
+        && data.sourceId is string && data.sourceId.size() >= 1 && data.sourceId.size() <= 128 && data.sourceId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.channelUsername is string && data.channelUsername.size() >= 5 && data.channelUsername.size() <= 68 && data.channelUsername.matches('^@[a-zA-Z0-9_]{4,64}$')
+        && data.channelTitle is string && data.channelTitle.size() >= 1 && data.channelTitle.size() <= 200
+        && data.externalMessageId is string && data.externalMessageId.size() >= 1 && data.externalMessageId.size() <= 64 && data.externalMessageId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.text is string && data.text.size() >= 1 && data.text.size() <= 5000
+        && data.publishedAt is string && data.publishedAt.size() >= 10 && data.publishedAt.size() <= 64
+        && data.fetchedAt is string && data.fetchedAt.size() >= 10 && data.fetchedAt.size() <= 64
+        && data.postUrl is string && data.postUrl.size() >= 12 && data.postUrl.size() <= 256
+        && data.contentHash is string && data.contentHash.size() >= 16 && data.contentHash.size() <= 128 && data.contentHash.matches('^[a-f0-9]{16,64}$')
+        && data.sourceType is string && data.sourceType.size() <= 32 && (data.sourceType in ['public_telegram', 'manual'])
+        && (!('analysisSentiment' in data) || (data.analysisSentiment is string && data.analysisSentiment.size() <= 16 && (data.analysisSentiment in ['BULLISH', 'BEARISH', 'NEUTRAL', 'MIXED'])))
+        && (!('analysisScore' in data) || (data.analysisScore is int && data.analysisScore >= -100 && data.analysisScore <= 100))
+        && (!('analysisCategory' in data) || (data.analysisCategory is string && data.analysisCategory.size() <= 32 && (data.analysisCategory in ['BOURSE', 'GOLD_CURRENCY', 'POLITICAL_MACRO', 'COMMODITIES'])))
+        && (!('analysisSummary' in data) || (data.analysisSummary is string && data.analysisSummary.size() <= 1500))
+        && (!('analysisSignal' in data) || (data.analysisSignal is string && data.analysisSignal.size() <= 16 && (data.analysisSignal in ['BUY', 'SELL', 'HOLD', 'WATCH', 'ALERT'])))
+        && (!('analysisRiskLevel' in data) || (data.analysisRiskLevel is string && data.analysisRiskLevel.size() <= 16 && (data.analysisRiskLevel in ['LOW', 'MEDIUM', 'HIGH'])))
+        && (!('analysisIndustryFocus' in data) || (data.analysisIndustryFocus is string && data.analysisIndustryFocus.size() <= 200))
+        && (!('analyzedAt' in data) || (data.analyzedAt is string && data.analyzedAt.size() <= 64))
+        && (!('analysisDetailsJson' in data) || (data.analysisDetailsJson is string && data.analysisDetailsJson.size() <= 4000))
+        && (!('mediaType' in data) || (data.mediaType is string && data.mediaType.size() <= 16 && (data.mediaType in ['text', 'photo', 'document'])))
+        && (!('views' in data) || (data.views is string && data.views.size() <= 64))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: MarketSignal (Strictly linked to real TelegramMessage)
+    function isValidMarketSignal(data) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'reportId', 'timeRange', 'insight', 'category',
+          'signalType', 'independentSourcesCount', 'primaryMessageDocId',
+          'primaryChannelUsername', 'primaryChannelTitle', 'primaryExternalMessageId',
+          'primaryPostUrl', 'primaryPublishedAt', 'primaryExcerpt', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'reportId', 'timeRange', 'insight', 'category',
+          'signalType', 'independentSourcesCount', 'primaryMessageDocId',
+          'primaryChannelUsername', 'primaryChannelTitle', 'primaryExternalMessageId',
+          'primaryPostUrl', 'primaryPublishedAt', 'primaryExcerpt', 'createdAt'
+        ])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128 && data.id.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId == request.auth.uid
+        && data.reportId is string && data.reportId.size() >= 1 && data.reportId.size() <= 128 && data.reportId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.timeRange is string && data.timeRange.size() <= 16 && (data.timeRange in ['24H', '7D', '30D'])
+        && data.insight is string && data.insight.size() >= 1 && data.insight.size() <= 2000
+        && data.category is string && data.category.size() <= 32 && (data.category in ['BOURSE', 'GOLD_CURRENCY', 'POLITICAL_MACRO', 'COMMODITIES'])
+        && data.signalType is string && data.signalType.size() <= 16 && (data.signalType in ['BULLISH', 'BEARISH', 'NEUTRAL', 'WATCH'])
+        && data.independentSourcesCount is int && data.independentSourcesCount >= 1 && data.independentSourcesCount <= 100
+        && data.primaryMessageDocId is string && data.primaryMessageDocId.size() >= 1 && data.primaryMessageDocId.size() <= 128 && data.primaryMessageDocId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.primaryChannelUsername is string && data.primaryChannelUsername.size() >= 5 && data.primaryChannelUsername.size() <= 68 && data.primaryChannelUsername.matches('^@[a-zA-Z0-9_]{4,64}$')
+        && data.primaryChannelTitle is string && data.primaryChannelTitle.size() >= 1 && data.primaryChannelTitle.size() <= 200
+        && data.primaryExternalMessageId is string && data.primaryExternalMessageId.size() >= 1 && data.primaryExternalMessageId.size() <= 64 && data.primaryExternalMessageId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.primaryPostUrl is string && data.primaryPostUrl.size() >= 12 && data.primaryPostUrl.size() <= 256
+        && data.primaryPublishedAt is string && data.primaryPublishedAt.size() >= 10 && data.primaryPublishedAt.size() <= 64
+        && data.primaryExcerpt is string && data.primaryExcerpt.size() >= 1 && data.primaryExcerpt.size() <= 500
+        && data.createdAt is timestamp;
+    }
+
+    // Validation Blueprint: MarketReport
+    function isValidMarketReport(data) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'date', 'timeRange', 'title',
+          'totalMessagesAnalyzed', 'totalVideosAnalyzed',
+          'executiveSummary', 'actionableStrategy',
+          'inputSignature', 'generatedAt', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'date', 'timeRange', 'title',
+          'totalMessagesAnalyzed', 'totalVideosAnalyzed', 'totalWebArticlesAnalyzed',
+          'executiveSummary', 'actionableStrategy',
+          'bourseSentiment', 'bourseScore', 'goldSentiment', 'goldScore',
+          'warRiskLevel', 'warRiskScore', 'warRiskStatusText',
+          'leadingIndustryName', 'leadingIndustryReason',
+          'bourseSummary', 'goldCurrencySummary', 'politicalEconomySummary',
+          'payloadJson', 'inputSignature', 'generatedAt', 'createdAt'
+        ])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128 && data.id.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId == request.auth.uid
+        && data.date is string && data.date.size() >= 8 && data.date.size() <= 32
+        && data.timeRange is string && data.timeRange.size() <= 16 && (data.timeRange in ['24H', '7D', '30D'])
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 300
+        && data.totalMessagesAnalyzed is int && data.totalMessagesAnalyzed >= 0 && data.totalMessagesAnalyzed <= 10000
+        && data.totalVideosAnalyzed is int && data.totalVideosAnalyzed >= 0 && data.totalVideosAnalyzed <= 1000
+        && (!('totalWebArticlesAnalyzed' in data) || (data.totalWebArticlesAnalyzed is int && data.totalWebArticlesAnalyzed >= 0 && data.totalWebArticlesAnalyzed <= 1000))
+        && data.executiveSummary is string && data.executiveSummary.size() >= 1 && data.executiveSummary.size() <= 10000
+        && data.actionableStrategy is string && data.actionableStrategy.size() >= 1 && data.actionableStrategy.size() <= 5000
+        && (!('bourseSentiment' in data) || (data.bourseSentiment is string && data.bourseSentiment.size() <= 32 && (data.bourseSentiment in ['STRONG_BULLISH', 'BULLISH', 'NEUTRAL', 'BEARISH', 'STRONG_BEARISH'])))
+        && (!('bourseScore' in data) || (data.bourseScore is int && data.bourseScore >= -100 && data.bourseScore <= 100))
+        && (!('goldSentiment' in data) || (data.goldSentiment is string && data.goldSentiment.size() <= 32 && (data.goldSentiment in ['STRONG_BULLISH', 'BULLISH', 'NEUTRAL', 'BEARISH', 'STRONG_BEARISH'])))
+        && (!('goldScore' in data) || (data.goldScore is int && data.goldScore >= -100 && data.goldScore <= 100))
+        && (!('warRiskLevel' in data) || (data.warRiskLevel is string && data.warRiskLevel.size() <= 16 && (data.warRiskLevel in ['LOW', 'MODERATE', 'HIGH', 'CRITICAL'])))
+        && (!('warRiskScore' in data) || (data.warRiskScore is int && data.warRiskScore >= 0 && data.warRiskScore <= 100))
+        && (!('warRiskStatusText' in data) || (data.warRiskStatusText is string && data.warRiskStatusText.size() <= 1000))
+        && (!('leadingIndustryName' in data) || (data.leadingIndustryName is string && data.leadingIndustryName.size() <= 200))
+        && (!('leadingIndustryReason' in data) || (data.leadingIndustryReason is string && data.leadingIndustryReason.size() <= 1500))
+        && (!('bourseSummary' in data) || (data.bourseSummary is string && data.bourseSummary.size() <= 4000))
+        && (!('goldCurrencySummary' in data) || (data.goldCurrencySummary is string && data.goldCurrencySummary.size() <= 4000))
+        && (!('politicalEconomySummary' in data) || (data.politicalEconomySummary is string && data.politicalEconomySummary.size() <= 4000))
+        && (!('payloadJson' in data) || (data.payloadJson is string && data.payloadJson.size() <= 60000))
+        && data.inputSignature is string && data.inputSignature.size() >= 16 && data.inputSignature.size() <= 128 && data.inputSignature.matches('^[a-f0-9]{16,64}$')
+        && data.generatedAt is string && data.generatedAt.size() >= 10 && data.generatedAt.size() <= 64
+        && data.createdAt is timestamp;
+    }
+
+    // Validation Blueprint: YouTubeChannel
+    function isValidYouTubeChannel(data) {
+      return data.keys().hasAll(['id', 'ownerId', 'handle', 'title', 'url', 'enabled', 'videosCount', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'handle', 'channelId', 'title', 'url', 'enabled', 'videosCount', 'status', 'errorMessage', 'lastSync', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128 && data.id.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId == request.auth.uid
+        && data.handle is string && data.handle.size() >= 2 && data.handle.size() <= 80 && data.handle.matches('^@[a-zA-Z0-9_.\\-]+$')
+        && (!('channelId' in data) || (data.channelId is string && data.channelId.size() <= 64))
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && data.url is string && data.url.size() >= 10 && data.url.size() <= 256
+        && data.enabled is bool
+        && data.videosCount is int && data.videosCount >= 0 && data.videosCount <= 100000
+        && data.status is string && data.status.size() <= 16 && (data.status in ['idle', 'syncing', 'success', 'error'])
+        && (!('errorMessage' in data) || (data.errorMessage is string && data.errorMessage.size() <= 500))
+        && (!('lastSync' in data) || (data.lastSync is string && data.lastSync.size() <= 64))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: YouTubeVideo
+    function isValidYouTubeVideo(data) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'sourceChannelId', 'channelHandle', 'channelTitle',
+          'title', 'url', 'publishedAt', 'daysAgo', 'hasTranscript',
+          'transcriptStatus', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'sourceChannelId', 'channelHandle', 'channelTitle',
+          'title', 'url', 'publishedAt', 'daysAgo', 'hasTranscript',
+          'transcriptStatus', 'transcriptText', 'thumbnailUrl',
+          'bourseSentiment', 'bourseScore', 'goldSentiment', 'goldScore',
+          'warRiskLevel', 'analysisSummary', 'analysisSource', 'analysisDetailsJson',
+          'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128 && data.id.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId == request.auth.uid
+        && data.sourceChannelId is string && data.sourceChannelId.size() >= 1 && data.sourceChannelId.size() <= 128 && data.sourceChannelId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.channelHandle is string && data.channelHandle.size() >= 2 && data.channelHandle.size() <= 80 && data.channelHandle.matches('^@[a-zA-Z0-9_.\\-]+$')
+        && data.channelTitle is string && data.channelTitle.size() >= 1 && data.channelTitle.size() <= 200
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 300
+        && data.url is string && data.url.size() >= 10 && data.url.size() <= 256
+        && data.publishedAt is string && data.publishedAt.size() >= 1 && data.publishedAt.size() <= 64
+        && data.daysAgo is int && data.daysAgo >= 0 && data.daysAgo <= 3650
+        && data.hasTranscript is bool
+        && data.transcriptStatus is string && data.transcriptStatus.size() <= 32 && (data.transcriptStatus in ['verified_transcript', 'transcript_unavailable'])
+        && (
+          (
+            data.transcriptStatus == 'verified_transcript'
+            && data.hasTranscript == true
+            && ('transcriptText' in data)
+            && data.transcriptText is string
+            && data.transcriptText.size() >= 40
+            && data.transcriptText.size() <= 15000
+          )
+          ||
+          (
+            data.transcriptStatus == 'transcript_unavailable'
+            && data.hasTranscript == false
+            && !('transcriptText' in data)
+            && (
+              !('analysisSummary' in data)
+              || (('analysisSource' in data) && data.analysisSource == 'gemini_video_url')
+            )
+          )
+        )
+        && (!('thumbnailUrl' in data) || (data.thumbnailUrl is string && data.thumbnailUrl.size() <= 256))
+        && (!('analysisSource' in data) || (data.analysisSource is string && data.analysisSource.size() <= 32 && (data.analysisSource in ['captions', 'gemini_video_url', 'manual'])))
+        && (!('analysisDetailsJson' in data) || (data.analysisDetailsJson is string && data.analysisDetailsJson.size() <= 4000))
+        && (!('bourseSentiment' in data) || (data.bourseSentiment is string && data.bourseSentiment.size() <= 16 && (data.bourseSentiment in ['BULLISH', 'BEARISH', 'NEUTRAL'])))
+        && (!('bourseScore' in data) || (data.bourseScore is int && data.bourseScore >= -100 && data.bourseScore <= 100))
+        && (!('goldSentiment' in data) || (data.goldSentiment is string && data.goldSentiment.size() <= 16 && (data.goldSentiment in ['BULLISH', 'BEARISH', 'NEUTRAL'])))
+        && (!('goldScore' in data) || (data.goldScore is int && data.goldScore >= -100 && data.goldScore <= 100))
+        && (!('warRiskLevel' in data) || (data.warRiskLevel is string && data.warRiskLevel.size() <= 16 && (data.warRiskLevel in ['LOW', 'MODERATE', 'HIGH', 'CRITICAL'])))
+        && (!('analysisSummary' in data) || (data.analysisSummary is string && data.analysisSummary.size() <= 2000))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: SchedulerJobState
+    function isValidSchedulerJobState(data) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'jobType', 'status', 'lockedUntilMs',
+          'newMessagesCount', 'duplicateMessagesCount', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'jobType', 'status', 'lockOwner', 'lockedUntilMs',
+          'lastRunId', 'lastStartedAt', 'lastFinishedAt',
+          'newMessagesCount', 'duplicateMessagesCount', 'lastReportId',
+          'lastError', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128 && data.id.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId == request.auth.uid
+        && data.jobType is string && data.jobType.size() <= 32 && (data.jobType in ['SCHEDULED_12H'])
+        && data.status is string && data.status.size() <= 16 && (data.status in ['idle', 'running', 'completed', 'failed'])
+        && (!('lockOwner' in data) || (data.lockOwner is string && data.lockOwner.size() <= 128))
+        && data.lockedUntilMs is int && data.lockedUntilMs >= 0
+        && (!('lastRunId' in data) || (data.lastRunId is string && data.lastRunId.size() <= 128))
+        && (!('lastStartedAt' in data) || (data.lastStartedAt is string && data.lastStartedAt.size() <= 64))
+        && (!('lastFinishedAt' in data) || (data.lastFinishedAt is string && data.lastFinishedAt.size() <= 64))
+        && data.newMessagesCount is int && data.newMessagesCount >= 0 && data.newMessagesCount <= 100000
+        && data.duplicateMessagesCount is int && data.duplicateMessagesCount >= 0 && data.duplicateMessagesCount <= 100000
+        && (!('lastReportId' in data) || (data.lastReportId is string && data.lastReportId.size() <= 128))
+        && (!('lastError' in data) || (data.lastError is string && data.lastError.size() <= 500))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: WebSource
+    function isValidWebSource(data) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'url', 'domain', 'title', 'category',
+          'extractorType', 'enabled', 'articlesCount', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'url', 'domain', 'title', 'category',
+          'feedUrl', 'wpCategoryId', 'extractorType', 'enabled',
+          'articlesCount', 'status', 'errorMessage', 'lastSync', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128 && data.id.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId == request.auth.uid
+        && data.url is string && data.url.size() >= 10 && data.url.size() <= 512
+        && data.domain is string && data.domain.size() >= 3 && data.domain.size() <= 128
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && data.category is string && data.category.size() <= 32 && (data.category in ['BOURSE', 'GOLD_CURRENCY', 'POLITICAL_MACRO', 'COMMODITIES'])
+        && (!('feedUrl' in data) || (data.feedUrl is string && data.feedUrl.size() <= 512))
+        && (!('wpCategoryId' in data) || (data.wpCategoryId is string && data.wpCategoryId.size() <= 64))
+        && data.extractorType is string && data.extractorType.size() <= 32 && (data.extractorType in ['rss', 'wp_json', 'html_auto'])
+        && data.enabled is bool
+        && data.articlesCount is int && data.articlesCount >= 0 && data.articlesCount <= 100000
+        && data.status is string && data.status.size() <= 16 && (data.status in ['idle', 'syncing', 'success', 'error'])
+        && (!('errorMessage' in data) || (data.errorMessage is string && data.errorMessage.size() <= 500))
+        && (!('lastSync' in data) || (data.lastSync is string && data.lastSync.size() <= 64))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: WebArticle
+    function isValidWebArticle(data) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'sourceId', 'sourceDomain', 'sourceTitle',
+          'title', 'url', 'publishedAt', 'daysAgo', 'fetchedAt',
+          'contentText', 'contentHash', 'extractionMethod', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'sourceId', 'sourceDomain', 'sourceTitle',
+          'title', 'url', 'publishedAt', 'daysAgo', 'fetchedAt',
+          'contentText', 'contentHash', 'extractionMethod',
+          'bourseSentiment', 'bourseScore', 'goldSentiment', 'goldScore',
+          'warRiskLevel', 'analysisSummary', 'analysisDetailsJson',
+          'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128 && data.id.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId == request.auth.uid
+        && data.sourceId is string && data.sourceId.size() >= 1 && data.sourceId.size() <= 128 && data.sourceId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.sourceDomain is string && data.sourceDomain.size() >= 3 && data.sourceDomain.size() <= 128
+        && data.sourceTitle is string && data.sourceTitle.size() >= 1 && data.sourceTitle.size() <= 200
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 350
+        && data.url is string && data.url.size() >= 10 && data.url.size() <= 512
+        && data.publishedAt is string && data.publishedAt.size() >= 10 && data.publishedAt.size() <= 64
+        && data.daysAgo is int && data.daysAgo >= 0 && data.daysAgo <= 3650
+        && data.fetchedAt is string && data.fetchedAt.size() >= 10 && data.fetchedAt.size() <= 64
+        && data.contentText is string && data.contentText.size() >= 40 && data.contentText.size() <= 20000
+        && data.contentHash is string && data.contentHash.size() >= 16 && data.contentHash.size() <= 128 && data.contentHash.matches('^[a-f0-9]{16,64}$')
+        && data.extractionMethod is string && data.extractionMethod.size() <= 32 && (data.extractionMethod in ['rss', 'wp_json', 'html', 'manual_url'])
+        && (!('bourseSentiment' in data) || (data.bourseSentiment is string && data.bourseSentiment.size() <= 16 && (data.bourseSentiment in ['BULLISH', 'BEARISH', 'NEUTRAL'])))
+        && (!('bourseScore' in data) || (data.bourseScore is int && data.bourseScore >= -100 && data.bourseScore <= 100))
+        && (!('goldSentiment' in data) || (data.goldSentiment is string && data.goldSentiment.size() <= 16 && (data.goldSentiment in ['BULLISH', 'BEARISH', 'NEUTRAL'])))
+        && (!('goldScore' in data) || (data.goldScore is int && data.goldScore >= -100 && data.goldScore <= 100))
+        && (!('warRiskLevel' in data) || (data.warRiskLevel is string && data.warRiskLevel.size() <= 16 && (data.warRiskLevel in ['LOW', 'MODERATE', 'HIGH', 'CRITICAL'])))
+        && (!('analysisSummary' in data) || (data.analysisSummary is string && data.analysisSummary.size() <= 2500))
+        && (!('analysisDetailsJson' in data) || (data.analysisDetailsJson is string && data.analysisDetailsJson.size() <= 4500))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Collection: /users/{userId}
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId) && (resource == null || existing().uid == request.auth.uid);
+      allow list: if false;
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == userId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']);
+      allow delete: if false;
+
+      // Subcollection: /users/{userId}/channels/{channelId}
+      match /channels/{channelId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(channelId) && (resource == null || existing().ownerId == request.auth.uid) && parentUserExists(userId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(channelId)
+          && isValidTrackedChannel(incoming())
+          && incoming().id == channelId
+          && incoming().ownerId == userId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(channelId)
+          && isValidTrackedChannel(incoming())
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().username == existing().username
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'messagesCount', 'status', 'errorMessage', 'lastFetchedAt', 'updatedAt'])
+            ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['enabled', 'updatedAt'])
+          )
+          && parentUserExists(userId);
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(channelId) && existing().ownerId == request.auth.uid && parentUserExists(userId);
+      }
+
+      // Subcollection: /users/{userId}/messages/{messageId}
+      match /messages/{messageId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(messageId) && (resource == null || existing().ownerId == request.auth.uid) && parentUserExists(userId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(messageId)
+          && isValidTelegramMessage(incoming())
+          && incoming().id == messageId
+          && incoming().ownerId == userId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId)
+          && exists(/databases/$(database)/documents/users/$(userId)/channels/$(incoming().sourceId));
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(messageId)
+          && isValidTelegramMessage(incoming())
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().sourceId == existing().sourceId
+          && incoming().channelUsername == existing().channelUsername
+          && incoming().externalMessageId == existing().externalMessageId
+          && incoming().text == existing().text
+          && incoming().postUrl == existing().postUrl
+          && incoming().contentHash == existing().contentHash
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'analysisSentiment', 'analysisScore', 'analysisCategory',
+            'analysisSummary', 'analysisSignal', 'analysisRiskLevel',
+            'analysisIndustryFocus', 'analyzedAt', 'analysisDetailsJson', 'updatedAt'
+          ])
+          && parentUserExists(userId);
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(messageId) && existing().ownerId == request.auth.uid && parentUserExists(userId);
+      }
+
+      // Subcollection: /users/{userId}/signals/{signalId}
+      match /signals/{signalId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(signalId) && (resource == null || existing().ownerId == request.auth.uid) && parentUserExists(userId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(signalId)
+          && isValidMarketSignal(incoming())
+          && incoming().id == signalId
+          && incoming().ownerId == userId
+          && incoming().createdAt == request.time
+          && parentUserExists(userId)
+          && exists(/databases/$(database)/documents/users/$(userId)/messages/$(incoming().primaryMessageDocId));
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(signalId) && existing().ownerId == request.auth.uid && parentUserExists(userId);
+      }
+
+      // Subcollection: /users/{userId}/reports/{reportId}
+      match /reports/{reportId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(reportId) && (resource == null || existing().ownerId == request.auth.uid) && parentUserExists(userId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(reportId)
+          && isValidMarketReport(incoming())
+          && incoming().id == reportId
+          && incoming().ownerId == userId
+          && incoming().createdAt == request.time
+          && parentUserExists(userId);
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(reportId) && existing().ownerId == request.auth.uid && parentUserExists(userId);
+      }
+
+      // Subcollection: /users/{userId}/yt_channels/{channelId}
+      match /yt_channels/{channelId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(channelId) && (resource == null || existing().ownerId == request.auth.uid) && parentUserExists(userId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(channelId)
+          && isValidYouTubeChannel(incoming())
+          && incoming().id == channelId
+          && incoming().ownerId == userId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(channelId)
+          && isValidYouTubeChannel(incoming())
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().handle == existing().handle
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['channelId', 'title', 'videosCount', 'status', 'errorMessage', 'lastSync', 'enabled', 'updatedAt'])
+          && parentUserExists(userId);
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(channelId) && existing().ownerId == request.auth.uid && parentUserExists(userId);
+      }
+
+      // Subcollection: /users/{userId}/yt_videos/{videoId}
+      match /yt_videos/{videoId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(videoId) && (resource == null || existing().ownerId == request.auth.uid) && parentUserExists(userId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(videoId)
+          && isValidYouTubeVideo(incoming())
+          && incoming().id == videoId
+          && incoming().ownerId == userId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId)
+          && exists(/databases/$(database)/documents/users/$(userId)/yt_channels/$(incoming().sourceChannelId));
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(videoId)
+          && isValidYouTubeVideo(incoming())
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().sourceChannelId == existing().sourceChannelId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'bourseSentiment', 'bourseScore', 'goldSentiment', 'goldScore',
+            'warRiskLevel', 'analysisSummary', 'analysisSource', 'analysisDetailsJson', 'updatedAt'
+          ])
+          && parentUserExists(userId);
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(videoId) && existing().ownerId == request.auth.uid && parentUserExists(userId);
+      }
+
+      // Subcollection: /users/{userId}/jobs/{jobId}
+      match /jobs/{jobId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(jobId) && (resource == null || existing().ownerId == request.auth.uid) && parentUserExists(userId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(jobId)
+          && isValidSchedulerJobState(incoming())
+          && incoming().id == jobId
+          && incoming().ownerId == userId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(jobId)
+          && isValidSchedulerJobState(incoming())
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().jobType == existing().jobType
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'lockOwner', 'lockedUntilMs', 'lastRunId',
+            'lastStartedAt', 'lastFinishedAt', 'newMessagesCount',
+            'duplicateMessagesCount', 'lastReportId', 'lastError', 'updatedAt'
+          ])
+          && parentUserExists(userId);
+        allow delete: if false;
+      }
+
+      // Subcollection: /users/{userId}/web_sources/{sourceId}
+      match /web_sources/{sourceId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(sourceId) && (resource == null || existing().ownerId == request.auth.uid) && parentUserExists(userId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(sourceId)
+          && isValidWebSource(incoming())
+          && incoming().id == sourceId
+          && incoming().ownerId == userId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(sourceId)
+          && isValidWebSource(incoming())
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().url == existing().url
+          && incoming().domain == existing().domain
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'feedUrl', 'wpCategoryId', 'extractorType',
+              'articlesCount', 'status', 'errorMessage', 'lastSync', 'updatedAt'
+            ])
+            ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['enabled', 'updatedAt'])
+          )
+          && parentUserExists(userId);
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(sourceId) && existing().ownerId == request.auth.uid && parentUserExists(userId);
+      }
+
+      // Subcollection: /users/{userId}/web_articles/{articleId}
+      match /web_articles/{articleId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(articleId) && (resource == null || existing().ownerId == request.auth.uid) && parentUserExists(userId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(articleId)
+          && isValidWebArticle(incoming())
+          && incoming().id == articleId
+          && incoming().ownerId == userId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId)
+          && exists(/databases/$(database)/documents/users/$(userId)/web_sources/$(incoming().sourceId));
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(articleId)
+          && isValidWebArticle(incoming())
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().sourceId == existing().sourceId
+          && incoming().url == existing().url
+          && incoming().contentHash == existing().contentHash
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'bourseSentiment', 'bourseScore', 'goldSentiment', 'goldScore',
+            'warRiskLevel', 'analysisSummary', 'analysisDetailsJson', 'updatedAt'
+          ])
+          && parentUserExists(userId);
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(articleId) && existing().ownerId == request.auth.uid && parentUserExists(userId);
+      }
+    }
+  }
+}

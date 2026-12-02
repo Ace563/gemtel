@@ -1,0 +1,1129 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Public profile metadata for the personal dashboard owner.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the user."
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Display name of the user."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when updated."
+        }
+      },
+      "required": ["uid", "displayName", "createdAt", "updatedAt"]
+    },
+    "TrackedChannel": {
+      "title": "TrackedChannel",
+      "description": "Public Telegram channel tracked by the dashboard owner in Firestore.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique channel identifier."
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the user who owns this tracked channel."
+        },
+        "username": {
+          "type": "string",
+          "maxLength": 68,
+          "pattern": "^@[a-zA-Z0-9_]{4,64}$",
+          "description": "Public Telegram @username."
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Display title of the channel."
+        },
+        "category": {
+          "type": "string",
+          "enum": ["BOURSE", "GOLD_CURRENCY", "POLITICAL_MACRO", "COMMODITIES"],
+          "maxLength": 32,
+          "description": "Market category of the channel."
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "Whether periodic syncing is enabled."
+        },
+        "messagesCount": {
+          "type": "integer",
+          "description": "Actual stored message count for this channel."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["idle", "syncing", "success", "error"],
+          "maxLength": 16,
+          "description": "Latest sync status."
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Optional channel description."
+        },
+        "errorMessage": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Optional error details from last sync attempt."
+        },
+        "lastFetchedAt": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "ISO timestamp of last fetch."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation server timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last update server timestamp."
+        }
+      },
+      "required": ["id", "ownerId", "username", "title", "category", "enabled", "messagesCount", "status", "createdAt", "updatedAt"]
+    },
+    "TelegramMessage": {
+      "title": "TelegramMessage",
+      "description": "Real extracted message and Gemini analysis stored in Firestore.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Deterministic message ID (tg_<channel>_<externalMessageId>)."
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner user UID."
+        },
+        "sourceId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Parent channel ID."
+        },
+        "channelUsername": {
+          "type": "string",
+          "maxLength": 68,
+          "pattern": "^@[a-zA-Z0-9_]{4,64}$",
+          "description": "Public Telegram @username."
+        },
+        "channelTitle": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Channel title."
+        },
+        "externalMessageId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Telegram post ID."
+        },
+        "text": {
+          "type": "string",
+          "maxLength": 5000,
+          "description": "Message text content."
+        },
+        "publishedAt": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "ISO timestamp when published on Telegram."
+        },
+        "fetchedAt": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "ISO timestamp when fetched."
+        },
+        "postUrl": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "Direct link https://t.me/<username>/<messageId>."
+        },
+        "contentHash": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-f0-9]{16,64}$",
+          "description": "SHA-256 content hash for deduplication and cache."
+        },
+        "sourceType": {
+          "type": "string",
+          "enum": ["public_telegram", "manual"],
+          "maxLength": 32,
+          "description": "Source type of the message."
+        },
+        "analysisSentiment": {
+          "type": "string",
+          "enum": ["BULLISH", "BEARISH", "NEUTRAL", "MIXED"],
+          "maxLength": 16,
+          "description": "Optional Gemini sentiment classification."
+        },
+        "analysisScore": {
+          "type": "integer",
+          "description": "Optional Gemini sentiment score (-100 to 100)."
+        },
+        "analysisCategory": {
+          "type": "string",
+          "enum": ["BOURSE", "GOLD_CURRENCY", "POLITICAL_MACRO", "COMMODITIES"],
+          "maxLength": 32,
+          "description": "Optional Gemini market category."
+        },
+        "analysisSummary": {
+          "type": "string",
+          "maxLength": 1500,
+          "description": "Optional Gemini summary in Persian."
+        },
+        "analysisSignal": {
+          "type": "string",
+          "enum": ["BUY", "SELL", "HOLD", "WATCH", "ALERT"],
+          "maxLength": 16,
+          "description": "Optional actionable signal."
+        },
+        "analysisRiskLevel": {
+          "type": "string",
+          "enum": ["LOW", "MEDIUM", "HIGH"],
+          "maxLength": 16,
+          "description": "Optional risk level."
+        },
+        "analysisIndustryFocus": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Optional focused TSE industry."
+        },
+        "analyzedAt": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Optional ISO timestamp when analyzed."
+        },
+        "analysisDetailsJson": {
+          "type": "string",
+          "maxLength": 4000,
+          "description": "Optional serialized tickers, keyPoints, and politicalImpact."
+        },
+        "mediaType": {
+          "type": "string",
+          "enum": ["text", "photo", "document"],
+          "maxLength": 16,
+          "description": "Optional Telegram media type."
+        },
+        "views": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Optional formatted view count."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when stored."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when updated."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "sourceId",
+        "channelUsername",
+        "channelTitle",
+        "externalMessageId",
+        "text",
+        "publishedAt",
+        "fetchedAt",
+        "postUrl",
+        "contentHash",
+        "sourceType",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MarketSignal": {
+      "title": "MarketSignal",
+      "description": "Extracted market signal strictly linked to a real Telegram message in Firestore (no fallback).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique signal ID."
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner UID."
+        },
+        "reportId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Parent MarketReport ID."
+        },
+        "timeRange": {
+          "type": "string",
+          "enum": ["24H", "7D", "30D"],
+          "maxLength": 16,
+          "description": "Report time window."
+        },
+        "insight": {
+          "type": "string",
+          "maxLength": 2000,
+          "description": "Signal claim/insight text."
+        },
+        "category": {
+          "type": "string",
+          "enum": ["BOURSE", "GOLD_CURRENCY", "POLITICAL_MACRO", "COMMODITIES"],
+          "maxLength": 32,
+          "description": "Market category."
+        },
+        "signalType": {
+          "type": "string",
+          "enum": ["BULLISH", "BEARISH", "NEUTRAL", "WATCH"],
+          "maxLength": 16,
+          "description": "Signal direction."
+        },
+        "independentSourcesCount": {
+          "type": "integer",
+          "description": "Count of distinct verified channels supporting this claim."
+        },
+        "primaryMessageDocId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Exact document ID in /users/{userId}/messages/{messageId}."
+        },
+        "primaryChannelUsername": {
+          "type": "string",
+          "maxLength": 68,
+          "pattern": "^@[a-zA-Z0-9_]{4,64}$",
+          "description": "Verified @username of the primary source message."
+        },
+        "primaryChannelTitle": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Verified title of the primary source channel."
+        },
+        "primaryExternalMessageId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Verified Telegram post ID."
+        },
+        "primaryPostUrl": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "Verified Telegram post URL https://t.me/<channel>/<id>."
+        },
+        "primaryPublishedAt": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Verified publication timestamp of the source post."
+        },
+        "primaryExcerpt": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Excerpt from the verified source message."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when created."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "reportId",
+        "timeRange",
+        "insight",
+        "category",
+        "signalType",
+        "independentSourcesCount",
+        "primaryMessageDocId",
+        "primaryChannelUsername",
+        "primaryChannelTitle",
+        "primaryExternalMessageId",
+        "primaryPostUrl",
+        "primaryPublishedAt",
+        "primaryExcerpt",
+        "createdAt"
+      ]
+    },
+    "MarketReport": {
+      "title": "MarketReport",
+      "description": "Gemini financial market intelligence report persisted in Firestore.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique report ID."
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner UID."
+        },
+        "date": {
+          "type": "string",
+          "maxLength": 32,
+          "description": "Report date YYYY-MM-DD."
+        },
+        "timeRange": {
+          "type": "string",
+          "enum": ["24H", "7D", "30D"],
+          "maxLength": 16,
+          "description": "Selected time window."
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Report headline."
+        },
+        "totalMessagesAnalyzed": {
+          "type": "integer",
+          "description": "Count of real messages analyzed."
+        },
+        "totalVideosAnalyzed": {
+          "type": "integer",
+          "description": "Count of real YouTube transcripts analyzed."
+        },
+        "totalWebArticlesAnalyzed": {
+          "type": "integer",
+          "description": "Count of real extracted web articles analyzed."
+        },
+        "executiveSummary": {
+          "type": "string",
+          "maxLength": 10000,
+          "description": "Executive summary in Persian."
+        },
+        "actionableStrategy": {
+          "type": "string",
+          "maxLength": 5000,
+          "description": "Actionable strategy based on evidence."
+        },
+        "bourseSentiment": {
+          "type": "string",
+          "enum": ["STRONG_BULLISH", "BULLISH", "NEUTRAL", "BEARISH", "STRONG_BEARISH"],
+          "maxLength": 32,
+          "description": "Independent Bourse sentiment."
+        },
+        "bourseScore": {
+          "type": "integer",
+          "description": "Independent Bourse score (-100 to 100)."
+        },
+        "goldSentiment": {
+          "type": "string",
+          "enum": ["STRONG_BULLISH", "BULLISH", "NEUTRAL", "BEARISH", "STRONG_BEARISH"],
+          "maxLength": 32,
+          "description": "Independent Gold/Currency sentiment."
+        },
+        "goldScore": {
+          "type": "integer",
+          "description": "Independent Gold/Currency score (-100 to 100)."
+        },
+        "warRiskLevel": {
+          "type": "string",
+          "enum": ["LOW", "MODERATE", "HIGH", "CRITICAL"],
+          "maxLength": 16,
+          "description": "Geopolitical risk level."
+        },
+        "warRiskScore": {
+          "type": "integer",
+          "description": "Geopolitical risk score (0 to 100)."
+        },
+        "warRiskStatusText": {
+          "type": "string",
+          "maxLength": 1000,
+          "description": "Geopolitical risk summary."
+        },
+        "leadingIndustryName": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Leading TSE industry name."
+        },
+        "leadingIndustryReason": {
+          "type": "string",
+          "maxLength": 1500,
+          "description": "Reason why this industry leads."
+        },
+        "bourseSummary": {
+          "type": "string",
+          "maxLength": 4000,
+          "description": "Bourse market breakdown summary."
+        },
+        "goldCurrencySummary": {
+          "type": "string",
+          "maxLength": 4000,
+          "description": "Gold and currency breakdown summary."
+        },
+        "politicalEconomySummary": {
+          "type": "string",
+          "maxLength": 4000,
+          "description": "Political economy breakdown summary."
+        },
+        "payloadJson": {
+          "type": "string",
+          "maxLength": 60000,
+          "description": "Serialized structured report payload (hotTickers, watchlist, leadingIndustry, warRiskIndex, marketStatus, youtubeSources)."
+        },
+        "inputSignature": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-f0-9]{16,64}$",
+          "description": "Deterministic cache signature."
+        },
+        "generatedAt": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "ISO timestamp when generated."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when stored."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "date",
+        "timeRange",
+        "title",
+        "totalMessagesAnalyzed",
+        "totalVideosAnalyzed",
+        "executiveSummary",
+        "actionableStrategy",
+        "inputSignature",
+        "generatedAt",
+        "createdAt"
+      ]
+    },
+    "YouTubeChannel": {
+      "title": "YouTubeChannel",
+      "description": "Tracked YouTube channel stored in Firestore.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique YouTube channel doc ID."
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner user UID."
+        },
+        "handle": {
+          "type": "string",
+          "maxLength": 80,
+          "pattern": "^@[a-zA-Z0-9_.\\-]+$",
+          "description": "YouTube channel @handle."
+        },
+        "channelId": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Resolved YouTube UC... channel ID."
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Channel title."
+        },
+        "url": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "Channel URL."
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "Whether syncing is enabled."
+        },
+        "videosCount": {
+          "type": "integer",
+          "description": "Count of videos with verified transcripts."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["idle", "syncing", "success", "error"],
+          "maxLength": 16,
+          "description": "Sync status."
+        },
+        "errorMessage": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Optional error or transcript notice."
+        },
+        "lastSync": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "ISO timestamp of last sync."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation server timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last update server timestamp."
+        }
+      },
+      "required": ["id", "ownerId", "handle", "title", "url", "enabled", "videosCount", "status", "createdAt", "updatedAt"]
+    },
+    "YouTubeVideo": {
+      "title": "YouTubeVideo",
+      "description": "Fetched YouTube video stored in Firestore with explicit transcriptStatus (never faked from title).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "YouTube video ID."
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner user UID."
+        },
+        "sourceChannelId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Parent YouTubeChannel doc ID."
+        },
+        "channelHandle": {
+          "type": "string",
+          "maxLength": 80,
+          "pattern": "^@[a-zA-Z0-9_.\\-]+$",
+          "description": "YouTube channel handle."
+        },
+        "channelTitle": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "YouTube channel title."
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Video title."
+        },
+        "url": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "Video watch URL."
+        },
+        "publishedAt": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Published date label or ISO string."
+        },
+        "daysAgo": {
+          "type": "integer",
+          "description": "Age in days."
+        },
+        "hasTranscript": {
+          "type": "boolean",
+          "description": "True ONLY if a real caption/subtitle track was extracted."
+        },
+        "transcriptStatus": {
+          "type": "string",
+          "enum": ["verified_transcript", "transcript_unavailable"],
+          "maxLength": 32,
+          "description": "Strict status: verified_transcript or transcript_unavailable."
+        },
+        "transcriptText": {
+          "type": "string",
+          "maxLength": 15000,
+          "description": "Real caption/transcript text (present only when transcriptStatus is verified_transcript)."
+        },
+        "bourseSentiment": {
+          "type": "string",
+          "enum": ["BULLISH", "BEARISH", "NEUTRAL"],
+          "maxLength": 16,
+          "description": "Optional Bourse sentiment (only for verified_transcript)."
+        },
+        "bourseScore": {
+          "type": "integer",
+          "description": "Optional Bourse score."
+        },
+        "goldSentiment": {
+          "type": "string",
+          "enum": ["BULLISH", "BEARISH", "NEUTRAL"],
+          "maxLength": 16,
+          "description": "Optional Gold sentiment (only for verified_transcript)."
+        },
+        "goldScore": {
+          "type": "integer",
+          "description": "Optional Gold score."
+        },
+        "warRiskLevel": {
+          "type": "string",
+          "enum": ["LOW", "MODERATE", "HIGH", "CRITICAL"],
+          "maxLength": 16,
+          "description": "Optional war risk level."
+        },
+        "analysisSummary": {
+          "type": "string",
+          "maxLength": 2000,
+          "description": "Optional Gemini video/transcript summary."
+        },
+        "analysisSource": {
+          "type": "string",
+          "enum": ["captions", "gemini_video_url", "manual"],
+          "maxLength": 32,
+          "description": "Explicit source of analysis (official captions, direct Gemini video URL, or manual paste)."
+        },
+        "analysisDetailsJson": {
+          "type": "string",
+          "maxLength": 4000,
+          "description": "Serialized keyForecasts, mentionedTickers, warRiskSummary, and focusedIndustry."
+        },
+        "thumbnailUrl": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "Optional YouTube video thumbnail URL."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when updated."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "sourceChannelId",
+        "channelHandle",
+        "channelTitle",
+        "title",
+        "url",
+        "publishedAt",
+        "daysAgo",
+        "hasTranscript",
+        "transcriptStatus",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SchedulerJobState": {
+      "title": "SchedulerJobState",
+      "description": "Persistent Cloud Scheduler job state and distributed lock in Firestore.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Job identifier (e.g. scheduled_12h)."
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner user UID."
+        },
+        "jobType": {
+          "type": "string",
+          "enum": ["SCHEDULED_12H"],
+          "maxLength": 32,
+          "description": "Type of scheduled job."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["idle", "running", "completed", "failed"],
+          "maxLength": 16,
+          "description": "Execution status."
+        },
+        "lockOwner": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Run ID holding the active execution lock."
+        },
+        "lockedUntilMs": {
+          "type": "integer",
+          "description": "Epoch ms until which the concurrency lock is active."
+        },
+        "lastRunId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Unique ID of last run."
+        },
+        "lastStartedAt": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "ISO timestamp when last started."
+        },
+        "lastFinishedAt": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "ISO timestamp when last finished."
+        },
+        "newMessagesCount": {
+          "type": "integer",
+          "description": "Count of new messages fetched in last run."
+        },
+        "duplicateMessagesCount": {
+          "type": "integer",
+          "description": "Count of duplicate messages skipped in last run."
+        },
+        "lastReportId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Generated report ID from last run."
+        },
+        "lastError": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Optional error from last run."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when updated."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "jobType",
+        "status",
+        "lockedUntilMs",
+        "newMessagesCount",
+        "duplicateMessagesCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WebSource": {
+      "title": "WebSource",
+      "description": "Tracked analytical financial website or category section stored in Firestore.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique web source doc ID."
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner user UID."
+        },
+        "url": {
+          "type": "string",
+          "maxLength": 512,
+          "description": "Canonical webpage or section URL."
+        },
+        "domain": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Canonical hostname/domain of the website."
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Display title of the website or section."
+        },
+        "category": {
+          "type": "string",
+          "enum": ["BOURSE", "GOLD_CURRENCY", "POLITICAL_MACRO", "COMMODITIES"],
+          "maxLength": 32,
+          "description": "Market category of the web source."
+        },
+        "feedUrl": {
+          "type": "string",
+          "maxLength": 512,
+          "description": "Optional discovered RSS/Atom feed URL."
+        },
+        "wpCategoryId": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Optional discovered WordPress REST category ID."
+        },
+        "extractorType": {
+          "type": "string",
+          "enum": ["rss", "wp_json", "html_auto"],
+          "maxLength": 32,
+          "description": "Discovered extraction strategy."
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "Whether periodic 12h syncing is enabled."
+        },
+        "articlesCount": {
+          "type": "integer",
+          "description": "Count of extracted articles stored for this source."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["idle", "syncing", "success", "error"],
+          "maxLength": 16,
+          "description": "Latest sync status."
+        },
+        "errorMessage": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Optional error message from last sync attempt."
+        },
+        "lastSync": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "ISO timestamp of last sync."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation server timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last update server timestamp."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "url",
+        "domain",
+        "title",
+        "category",
+        "extractorType",
+        "enabled",
+        "articlesCount",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WebArticle": {
+      "title": "WebArticle",
+      "description": "Extracted analytical article from a tracked financial website stored in Firestore.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Deterministic article ID."
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner user UID."
+        },
+        "sourceId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Parent WebSource doc ID."
+        },
+        "sourceDomain": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Website domain."
+        },
+        "sourceTitle": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Parent website/section title."
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 350,
+          "description": "Article headline."
+        },
+        "url": {
+          "type": "string",
+          "maxLength": 512,
+          "description": "Canonical article URL."
+        },
+        "publishedAt": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "ISO timestamp when published."
+        },
+        "daysAgo": {
+          "type": "integer",
+          "description": "Age in days."
+        },
+        "fetchedAt": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "ISO timestamp when fetched."
+        },
+        "contentText": {
+          "type": "string",
+          "maxLength": 20000,
+          "description": "Clean extracted article body text."
+        },
+        "contentHash": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-f0-9]{16,64}$",
+          "description": "SHA-256 content hash for deduplication."
+        },
+        "extractionMethod": {
+          "type": "string",
+          "enum": ["rss", "wp_json", "html", "manual_url"],
+          "maxLength": 32,
+          "description": "How this article was extracted."
+        },
+        "bourseSentiment": {
+          "type": "string",
+          "enum": ["BULLISH", "BEARISH", "NEUTRAL"],
+          "maxLength": 16,
+          "description": "Optional Gemini Bourse sentiment."
+        },
+        "bourseScore": {
+          "type": "integer",
+          "description": "Optional Gemini Bourse score (-100 to 100)."
+        },
+        "goldSentiment": {
+          "type": "string",
+          "enum": ["BULLISH", "BEARISH", "NEUTRAL"],
+          "maxLength": 16,
+          "description": "Optional Gemini Gold/FX sentiment."
+        },
+        "goldScore": {
+          "type": "integer",
+          "description": "Optional Gemini Gold/FX score (-100 to 100)."
+        },
+        "warRiskLevel": {
+          "type": "string",
+          "enum": ["LOW", "MODERATE", "HIGH", "CRITICAL"],
+          "maxLength": 16,
+          "description": "Optional Gemini geopolitical risk level."
+        },
+        "analysisSummary": {
+          "type": "string",
+          "maxLength": 2500,
+          "description": "Optional Gemini article summary in Persian."
+        },
+        "analysisDetailsJson": {
+          "type": "string",
+          "maxLength": 4500,
+          "description": "Optional serialized forecasts, tickers, warRiskSummary, and focusedIndustry."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when stored."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when updated."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "sourceId",
+        "sourceDomain",
+        "sourceTitle",
+        "title",
+        "url",
+        "publishedAt",
+        "daysAgo",
+        "fetchedAt",
+        "contentText",
+        "contentHash",
+        "extractionMethod",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Root user profile document for personal dashboard access."
+    },
+    "/users/{userId}/channels/{channelId}": {
+      "schema": { "$ref": "#/entities/TrackedChannel" },
+      "description": "Public Telegram channels tracked by the user."
+    },
+    "/users/{userId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/TelegramMessage" },
+      "description": "Extracted public Telegram messages and analyses belonging to the user."
+    },
+    "/users/{userId}/signals/{signalId}": {
+      "schema": { "$ref": "#/entities/MarketSignal" },
+      "description": "Verified market signals linked to real Telegram messages."
+    },
+    "/users/{userId}/reports/{reportId}": {
+      "schema": { "$ref": "#/entities/MarketReport" },
+      "description": "Generated Gemini market reports belonging to the user."
+    },
+    "/users/{userId}/yt_channels/{channelId}": {
+      "schema": { "$ref": "#/entities/YouTubeChannel" },
+      "description": "Tracked YouTube channels belonging to the user."
+    },
+    "/users/{userId}/yt_videos/{videoId}": {
+      "schema": { "$ref": "#/entities/YouTubeVideo" },
+      "description": "Fetched YouTube videos with verified_transcript or transcript_unavailable status."
+    },
+    "/users/{userId}/jobs/{jobId}": {
+      "schema": { "$ref": "#/entities/SchedulerJobState" },
+      "description": "Scheduled 12-hour job execution state and concurrency lock."
+    },
+    "/users/{userId}/web_sources/{sourceId}": {
+      "schema": { "$ref": "#/entities/WebSource" },
+      "description": "Tracked analytical websites and sections belonging to the user."
+    },
+    "/users/{userId}/web_articles/{articleId}": {
+      "schema": { "$ref": "#/entities/WebArticle" },
+      "description": "Extracted website articles and Gemini analyses belonging to the user."
+    }
+  }
+}
