@@ -17,6 +17,7 @@ import {
   runUserPaperTradingCycle,
   type Tick,
 } from './paperTradingEngine.ts';
+import { asyncHandler } from './utils.ts';
 
 export interface PaperAuthenticatedRequest extends Request {
   authCtx?: FirestoreAuthContext;
@@ -39,31 +40,143 @@ function normalizeSymbol(raw: unknown): string {
     .slice(0, 40);
 }
 
+const autoProcessLastRunMs = new Map<string, number>();
+
+export async function tryAutoExecuteEligibleOrders(
+  userId: string,
+  email?: string,
+  options?: { forceCheck?: boolean }
+): Promise<{
+  attempted: boolean;
+  filledCount: number;
+  rejectedCount: number;
+  deferredBefore1230Count: number;
+}> {
+  try {
+    const state = await getPaperDashboardState(userId, email);
+    const pendingOrders = state.orders.filter((o) => o.status === 'PENDING');
+    if (pendingOrders.length === 0 && state.positions.length === 0) {
+      return { attempted: false, filledCount: 0, rejectedCount: 0, deferredBefore1230Count: 0 };
+    }
+
+    if (state.tehranClock.isWeekendHoliday && state.portfolio.executeAfter1230Only) {
+      return {
+        attempted: false,
+        filledCount: 0,
+        rejectedCount: 0,
+        deferredBefore1230Count: pendingOrders.length,
+      };
+    }
+
+    const canExecute =
+      !state.portfolio.executeAfter1230Only || state.tehranClock.isAfter1230;
+    if (!canExecute) {
+      return {
+        attempted: false,
+        filledCount: 0,
+        rejectedCount: 0,
+        deferredBefore1230Count: pendingOrders.length,
+      };
+    }
+
+    if (!options?.forceCheck) {
+      const lastMs = autoProcessLastRunMs.get(userId) || 0;
+      if (Date.now() - lastMs < 60_000) {
+        return { attempted: false, filledCount: 0, rejectedCount: 0, deferredBefore1230Count: 0 };
+      }
+    }
+    autoProcessLastRunMs.set(userId, Date.now());
+
+    const activeSymbols = [
+      ...new Set([
+        ...state.positions.map((p) => p.symbol),
+        ...pendingOrders.map((o) => o.symbol),
+      ]),
+    ].slice(0, 25);
+
+    if (activeSymbols.length === 0) {
+      return { attempted: false, filledCount: 0, rejectedCount: 0, deferredBefore1230Count: 0 };
+    }
+
+    const liveRes = await fetchTicksForSymbols(activeSymbols);
+    const tickMap = new Map<string, Tick>();
+    for (const [sym, tick] of Object.entries(liveRes.ticks)) {
+      tickMap.set(sym, {
+        lastPrice: tick.lastPrice,
+        dayVolume: tick.dayVolume,
+        avgVolume20d: tick.avgVolume20d,
+        thresholdMin: tick.thresholdMin,
+        thresholdMax: tick.thresholdMax,
+        source: tick.source || 'tsetmc_live',
+      });
+    }
+
+    if (tickMap.size === 0) {
+      return { attempted: true, filledCount: 0, rejectedCount: 0, deferredBefore1230Count: 0 };
+    }
+
+    const cycleRes = await runUserPaperTradingCycle({
+      userId,
+      email,
+      tickMap,
+    });
+
+    return {
+      attempted: true,
+      filledCount: cycleRes.filledCount,
+      rejectedCount: cycleRes.rejectedCount,
+      deferredBefore1230Count: cycleRes.deferredBefore1230Count,
+    };
+  } catch (err) {
+    console.warn('[Auto Paper Order Execution Warning]:', err);
+    return { attempted: false, filledCount: 0, rejectedCount: 0, deferredBefore1230Count: 0 };
+  }
+}
+
+export async function runPendingPaperTradingForAllUsers(): Promise<void> {
+  const clock = getTehranTimeRuleStatus();
+  if (clock.isWeekendHoliday) return;
+
+  const [pendingUsers, posUsers] = await Promise.all([
+    db
+      .select({ userId: paperSchema.paperOrders.userId })
+      .from(paperSchema.paperOrders)
+      .where(eq(paperSchema.paperOrders.status, 'PENDING')),
+    db.select({ userId: paperSchema.paperPositions.userId }).from(paperSchema.paperPositions),
+  ]);
+
+  const userIds = [
+    ...new Set([...pendingUsers.map((r) => r.userId), ...posUsers.map((r) => r.userId)]),
+  ];
+  for (const uid of userIds) {
+    await tryAutoExecuteEligibleOrders(uid, undefined, { forceCheck: true });
+  }
+}
+
 /**
  * 1. GET /api/paper/state
  */
-router.get('/state', async (req: PaperAuthenticatedRequest, res: Response) => {
+router.get('/state', asyncHandler(async (req: PaperAuthenticatedRequest, res: Response) => {
   const authCtx = req.authCtx;
   if (!authCtx?.uid) {
     return res.status(401).json({ error: 'احراز هویت نامعتبر است.' });
   }
 
   try {
-    const state = await getPaperDashboardState(
-      authCtx.uid,
-      authCtx.mode === 'user_token' ? authCtx.email : undefined
-    );
+    const email = authCtx.mode === 'user_token' ? authCtx.email : undefined;
+    await tryAutoExecuteEligibleOrders(authCtx.uid, email);
+    const state = await getPaperDashboardState(authCtx.uid, email);
     return res.json({ success: true, ...state });
   } catch (err: any) {
     console.error('[GET /api/paper/state Error]:', err);
     return res.status(500).json({ error: 'خطا در دریافت وضعیت سبد آزمایشی.' });
   }
-});
+}));
 
 /**
  * 2. PUT /api/paper/settings
  */
-router.put('/settings', async (req: PaperAuthenticatedRequest, res: Response) => {
+router.put('/settings', asyncHandler(async (req: PaperAuthenticatedRequest, res: Response) => {
   const authCtx = req.authCtx;
   if (!authCtx?.uid) {
     return res.status(401).json({ error: 'احراز هویت نامعتبر است.' });
@@ -121,12 +234,12 @@ router.put('/settings', async (req: PaperAuthenticatedRequest, res: Response) =>
     console.error('[PUT /api/paper/settings Error]:', err);
     return res.status(500).json({ error: 'خطا در ذخیره تنظیمات سبد آزمایشی.' });
   }
-});
+}));
 
 /**
  * 3. POST /api/paper/orders
  */
-router.post('/orders', async (req: PaperAuthenticatedRequest, res: Response) => {
+router.post('/orders', asyncHandler(async (req: PaperAuthenticatedRequest, res: Response) => {
   const authCtx = req.authCtx;
   if (!authCtx?.uid) {
     return res.status(401).json({ error: 'احراز هویت نامعتبر است.' });
@@ -192,23 +305,37 @@ router.post('/orders', async (req: PaperAuthenticatedRequest, res: Response) => 
       })
       .returning();
 
+    const execSummary = await tryAutoExecuteEligibleOrders(authCtx.uid, email, {
+      forceCheck: true,
+    });
     const state = await getPaperDashboardState(authCtx.uid, email);
+    const updatedOrder = state.orders.find((o) => o.id === created.id) || created;
+    const actionLabel = side === 'BUY' ? 'خرید' : 'فروش';
+    const message =
+      updatedOrder.status === 'FILLED'
+        ? `سفارش ${actionLabel} «${symbol}» بلافاصله با قیمت ${Math.round(
+            updatedOrder.executedPrice || 0
+          ).toLocaleString('fa-IR')} ریال اجرا شد.`
+        : execSummary.attempted && updatedOrder.status !== 'PENDING'
+          ? updatedOrder.executionNote || `سفارش ${actionLabel} «${symbol}» پردازش شد.`
+          : `سفارش ${actionLabel} «${symbol}» در صف انتظار ثبت شد.`;
+
     return res.status(201).json({
       success: true,
-      order: created,
-      message: `سفارش ${side === 'BUY' ? 'خرید' : 'فروش'} «${symbol}» در صف انتظار ثبت شد.`,
+      order: updatedOrder,
+      message,
       ...state,
     });
   } catch (err: any) {
     console.error('[POST /api/paper/orders Error]:', err);
     return res.status(500).json({ error: 'خطا در ثبت سفارش آزمایشی.' });
   }
-});
+}));
 
 /**
  * 4. POST /api/paper/orders/:id/cancel
  */
-router.post('/orders/:id/cancel', async (req: PaperAuthenticatedRequest, res: Response) => {
+router.post('/orders/:id/cancel', asyncHandler(async (req: PaperAuthenticatedRequest, res: Response) => {
   const authCtx = req.authCtx;
   if (!authCtx?.uid) {
     return res.status(401).json({ error: 'احراز هویت نامعتبر است.' });
@@ -252,12 +379,12 @@ router.post('/orders/:id/cancel', async (req: PaperAuthenticatedRequest, res: Re
     console.error('[POST /api/paper/orders/:id/cancel Error]:', err);
     return res.status(500).json({ error: 'خطا در لغو سفارش.' });
   }
-});
+}));
 
 /**
  * 5. POST /api/paper/orders/from-latest-report
  */
-router.post('/orders/from-latest-report', async (req: PaperAuthenticatedRequest, res: Response) => {
+router.post('/orders/from-latest-report', asyncHandler(async (req: PaperAuthenticatedRequest, res: Response) => {
   const authCtx = req.authCtx;
   if (!authCtx?.uid) {
     return res.status(401).json({ error: 'احراز هویت نامعتبر است.' });
@@ -272,28 +399,39 @@ router.post('/orders/from-latest-report', async (req: PaperAuthenticatedRequest,
     }
 
     const { createdCount } = await queueAutoSignalOrdersFromReport(authCtx.uid, email, latest);
+    const execSummary = await tryAutoExecuteEligibleOrders(authCtx.uid, email, {
+      forceCheck: true,
+    });
     const state = await getPaperDashboardState(authCtx.uid, email);
+
+    let message =
+      createdCount > 0
+        ? `${createdCount} سفارش جدید از نمادهای دیده‌بان گزارش ${latest.date} ثبت شد.`
+        : 'سفارش جدیدی از آخرین گزارش باقی نمانده بود یا قبلاً ثبت شده است.';
+
+    if (execSummary.filledCount > 0) {
+      message = `${createdCount} سفارش بررسی و ${execSummary.filledCount} معامله بلافاصله اجرا شد.`;
+    } else if (createdCount > 0 && execSummary.rejectedCount > 0) {
+      message = `${createdCount} سفارش ثبت شد اما ${execSummary.rejectedCount} سفارش به دلیل کم‌حجمی رد شد.`;
+    }
 
     return res.json({
       success: true,
       createdCount,
-      message:
-        createdCount > 0
-          ? `${createdCount} سفارش جدید از نمادهای دیده‌بان گزارش ${latest.date} ثبت شد.`
-          : 'سفارش جدیدی از آخرین گزارش باقی نمانده بود یا قبلاً ثبت شده است.',
+      message,
       ...state,
     });
   } catch (err: any) {
     console.error('[POST /api/paper/orders/from-latest-report Error]:', err);
     return res.status(500).json({ error: 'خطا در استخراج سفارش از گزارش تحلیلی.' });
   }
-});
+}));
 
 /**
  * 6. POST /api/paper/ticks/fetch
  * واکشی قیمت زنده و میانگین حجم ۲۰ روزه از TSETMC برای نمادهای فعال
  */
-router.post('/ticks/fetch', async (req: PaperAuthenticatedRequest, res: Response) => {
+router.post('/ticks/fetch', asyncHandler(async (req: PaperAuthenticatedRequest, res: Response) => {
   const authCtx = req.authCtx;
   if (!authCtx?.uid) {
     return res.status(401).json({ error: 'احراز هویت نامعتبر است.' });
@@ -335,13 +473,13 @@ router.post('/ticks/fetch', async (req: PaperAuthenticatedRequest, res: Response
     console.error('[POST /api/paper/ticks/fetch Error]:', err);
     return res.status(500).json({ error: 'خطا در واکشی قیمت زنده نمادها.' });
   }
-});
+}));
 
 /**
  * 7. POST /api/paper/process
  * اجرای اتمیک موتور معاملات مجازی با تیک‌های زنده TSETMC یا تیک‌های دستی ارسال‌شده از کلاینت
  */
-router.post('/process', async (req: PaperAuthenticatedRequest, res: Response) => {
+router.post('/process', asyncHandler(async (req: PaperAuthenticatedRequest, res: Response) => {
   const authCtx = req.authCtx;
   if (!authCtx?.uid) {
     return res.status(401).json({ error: 'احراز هویت نامعتبر است.' });
@@ -390,6 +528,7 @@ router.post('/process', async (req: PaperAuthenticatedRequest, res: Response) =>
           avgVolume20d,
           thresholdMin,
           thresholdMax,
+          source: 'manual',
         });
       }
     }
@@ -406,6 +545,7 @@ router.post('/process', async (req: PaperAuthenticatedRequest, res: Response) =>
             avgVolume20d: tick.avgVolume20d,
             thresholdMin: tick.thresholdMin,
             thresholdMax: tick.thresholdMax,
+            source: tick.source || 'tsetmc_live',
           });
         }
         Object.assign(tickErrors, liveRes.errors);
@@ -445,6 +585,6 @@ router.post('/process', async (req: PaperAuthenticatedRequest, res: Response) =>
     console.error('[POST /api/paper/process Error]:', err);
     return res.status(500).json({ error: 'خطا در اجرای موتور معاملات مجازی.' });
   }
-});
+}));
 
 export default router;

@@ -1,6 +1,7 @@
 import React, { useEffect } from 'react';
 import { X, ExternalLink, Link2, FileCheck2 } from 'lucide-react';
 import type { ReportEvidenceSource } from '../types';
+import { safeHref } from '../utils/url';
 
 export interface EvidenceDrawerPayload {
   title: string;
@@ -113,17 +114,28 @@ export const EvidenceDrawer: React.FC<EvidenceDrawerProps> = ({ payload, onClose
                     )}
                   </div>
 
-                  <a
-                    href={ev.postUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    dir="ltr"
-                    className="inline-flex items-center gap-1.5 text-emerald-400 hover:text-emerald-300 font-mono transition-colors"
-                  >
-                    <Link2 className="w-3.5 h-3.5" />
-                    <span>{ev.postUrl.replace(/^https?:\/\//, '')}</span>
-                    <ExternalLink className="w-3 h-3" />
-                  </a>
+                  {(() => {
+                    const safePostUrl = safeHref(ev.postUrl);
+                    const cleanLabel = ev.postUrl.replace(/^https?:\/\//, '');
+                    return safePostUrl ? (
+                      <a
+                        href={safePostUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        dir="ltr"
+                        className="inline-flex items-center gap-1.5 text-emerald-400 hover:text-emerald-300 font-mono transition-colors"
+                      >
+                        <Link2 className="w-3.5 h-3.5" />
+                        <span>{cleanLabel}</span>
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                    ) : (
+                      <span dir="ltr" className="inline-flex items-center gap-1.5 text-slate-400 font-mono">
+                        <Link2 className="w-3.5 h-3.5" />
+                        <span>{cleanLabel}</span>
+                      </span>
+                    );
+                  })()}
                 </div>
               </div>
             ))

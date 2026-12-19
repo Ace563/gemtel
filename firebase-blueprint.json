@@ -16,6 +16,10 @@
           "maxLength": 120,
           "description": "Display name of the user."
         },
+        "dismissedDefaultWebSource": {
+          "type": "boolean",
+          "description": "Whether the user explicitly dismissed the default web source."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",
@@ -147,7 +151,7 @@
         },
         "text": {
           "type": "string",
-          "maxLength": 5000,
+          "maxLength": 25000,
           "description": "Message text content."
         },
         "publishedAt": {
@@ -653,6 +657,11 @@
           "maxLength": 64,
           "description": "Published date label or ISO string."
         },
+        "publishedIso": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Normalized ISO-8601 publication timestamp."
+        },
         "daysAgo": {
           "type": "integer",
           "description": "Age in days."
@@ -669,8 +678,19 @@
         },
         "transcriptText": {
           "type": "string",
-          "maxLength": 15000,
+          "maxLength": 120000,
           "description": "Real caption/transcript text (present only when transcriptStatus is verified_transcript)."
+        },
+        "marketRelevance": {
+          "type": "string",
+          "enum": ["relevant", "irrelevant", "pending"],
+          "maxLength": 16,
+          "description": "Market topic relevance status (relevant, irrelevant, or pending)."
+        },
+        "relevanceReason": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Short Persian explanation of why the video is relevant or irrelevant to market analysis."
         },
         "bourseSentiment": {
           "type": "string",

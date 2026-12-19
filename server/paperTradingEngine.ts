@@ -21,8 +21,8 @@ const BREAKEVEN_TRIGGER_PCT = 0.05;
 const BREAKEVEN_LOCK_PCT = 0.005;
 /** فاصله حد ضرر متحرک از بالاترین قیمت (اگر در portfolio تعریف نشده باشد) */
 const DEFAULT_TRAILING_PCT = 0.05;
-/** سفارش PENDING بعد از این مدت منقضی می‌شود */
-const ORDER_TTL_MS = 24 * 60 * 60 * 1000;
+/** سفارش PENDING بعد از این مدت منقضی می‌شود (۷۲ ساعت برای پوشش تعطیلات آخر هفته بورس) */
+const ORDER_TTL_MS = 72 * 60 * 60 * 1000;
 
 // ─────────────────────────── تایپ‌ها ───────────────────────────
 export interface Tick {
@@ -31,6 +31,7 @@ export interface Tick {
   dayVolume: number;
   thresholdMin: number;
   thresholdMax: number;
+  source?: 'tsetmc_live' | 'manual';
 }
 
 export interface ProcessContext {
@@ -49,6 +50,8 @@ export interface ProcessContext {
   isFinalTick: boolean;
   /** اگر ساعت تهران از ۱۲:۳۰ عبور کرده یا اجبار جلسه پایانی توسط کاربر فعال شده باشد */
   canExecuteOrders?: boolean;
+  /** آیا اجرای فعلی پیش از ساعت ۱۲:۳۰ و با کلید آزمایشی اجباری انجام شده است */
+  forcedBefore1230?: boolean;
   now?: Date;
 }
 
@@ -106,7 +109,8 @@ async function closePosition(
   pos: typeof paperSchema.paperPositions.$inferSelect,
   execPrice: number,
   exitReason: 'TAKE_PROFIT' | 'STOP_LOSS' | 'SIGNAL_SELL',
-  now: Date
+  now: Date,
+  executionNote: string | null = null
 ) {
   const assetClass = toAssetClass(pos.assetClass);
   const rates = COMMISSION_RATES[assetClass];
@@ -134,6 +138,7 @@ async function closePosition(
     netPnl: Math.round(netPnl),
     netPnlPct: Number(netPnlPct.toFixed(2)),
     exitReason,
+    executionNote,
     openedAt: pos.openedAt,
     closedAt: now,
   });
@@ -149,6 +154,13 @@ export async function processPaperTrading(ctx: ProcessContext): Promise<ProcessR
   const now = ctx.now ?? new Date();
   const trailingPct = portfolio.trailingPct ?? DEFAULT_TRAILING_PCT;
   const canExecuteOrders = ctx.canExecuteOrders ?? true;
+
+  const buildTagString = (tick?: Tick) => {
+    const tags: string[] = [];
+    if (tick?.source === 'manual') tags.push('[تیک دستی]');
+    if (ctx.forcedBefore1230) tags.push('[اجرای آزمایشی پیش از ۱۲:۳۰]');
+    return tags.join(' ');
+  };
 
   let currentCash = ctx.startingCash;
   let filledCount = 0;
@@ -192,12 +204,14 @@ export async function processPaperTrading(ctx: ProcessContext): Promise<ProcessR
     // خروج فقط با تایید نقدشوندگی؛ وگرنه پوزیشن باز می‌ماند و فقط به‌روز می‌شود
     if ((hitStopLoss || hitTakeProfit) && volumeRatio >= portfolio.minVolumeRatio) {
       const { price: execPrice } = sellExecution(tick);
+      const exitTag = tick.source === 'manual' ? '[تیک دستی]' : null;
       const { netProceeds } = await closePosition(
         tx,
         pos,
         execPrice,
         hitTakeProfit ? 'TAKE_PROFIT' : 'STOP_LOSS',
-        now
+        now,
+        exitTag
       );
 
       currentCash += netProceeds;
@@ -312,6 +326,9 @@ export async function processPaperTrading(ctx: ProcessContext): Promise<ProcessR
       currentCash -= grossCost + fee;
       filledCount++;
 
+      const tagStr = buildTagString(tick);
+      const tagSuffix = tagStr ? ` ${tagStr}` : '';
+
       await updateOrder(tx, order.id, {
         status: 'FILLED',
         executedPrice: execPrice,
@@ -319,8 +336,8 @@ export async function processPaperTrading(ctx: ProcessContext): Promise<ProcessR
         commissionPaid: fee,
         ...volumeFields,
         executionNote: inQueue
-          ? `تکمیل خرید سرخطی در صف خرید با ${ratioLabel}`
-          : `تکمیل خرید پس از ۱۲:۳۰ با ${ratioLabel}`,
+          ? `تکمیل خرید سرخطی در صف خرید با ${ratioLabel}${tagSuffix}`
+          : `تکمیل خرید با ${ratioLabel}${tagSuffix}`,
         executedAt: now,
       });
 
@@ -405,7 +422,16 @@ export async function processPaperTrading(ctx: ProcessContext): Promise<ProcessR
       }
 
       const { price: execPrice } = sellExecution(tick);
-      const { netProceeds, sellFee } = await closePosition(tx, pos, execPrice, 'SIGNAL_SELL', now);
+      const tagStr = buildTagString(tick);
+      const tagSuffix = tagStr ? ` ${tagStr}` : '';
+      const { netProceeds, sellFee } = await closePosition(
+        tx,
+        pos,
+        execPrice,
+        'SIGNAL_SELL',
+        now,
+        tagStr || null
+      );
 
       currentCash += netProceeds;
       filledCount++;
@@ -417,7 +443,7 @@ export async function processPaperTrading(ctx: ProcessContext): Promise<ProcessR
         quantity: pos.quantity,
         commissionPaid: sellFee,
         ...volumeFields,
-        executionNote: `تکمیل فروش سیگنالی با ${ratioLabel}`,
+        executionNote: `تکمیل فروش سیگنالی با ${ratioLabel}${tagSuffix}`,
         executedAt: now,
       });
     }
@@ -540,6 +566,11 @@ export async function runUserPaperTradingCycle(params: {
       portfolio = created;
     }
 
+    const forcedBefore1230 =
+      Boolean(params.forcePost1230Execution) &&
+      portfolio.executeAfter1230Only &&
+      !clock.isAfter1230;
+
     const canExecuteOrders =
       !portfolio.executeAfter1230Only ||
       clock.isAfter1230 ||
@@ -561,6 +592,7 @@ export async function runUserPaperTradingCycle(params: {
       startingCash: portfolio.cash,
       isFinalTick,
       canExecuteOrders,
+      forcedBefore1230,
     });
 
     await tx
@@ -594,7 +626,11 @@ export async function queueAutoSignalOrdersFromReport(
   }
 
   const hotTickers = Array.isArray(report.hotTickers) ? report.hotTickers : [];
-  if (hotTickers.length === 0) {
+  const leadingIndustryTickers = Array.isArray(report.leadingIndustry?.keyTickers)
+    ? report.leadingIndustry.keyTickers
+    : [];
+
+  if (hotTickers.length === 0 && leadingIndustryTickers.length === 0) {
     return { createdCount: 0 };
   }
 
@@ -612,30 +648,45 @@ export async function queueAutoSignalOrdersFromReport(
   ]);
 
   let createdCount = 0;
+  let buyCreatedCount = 0;
   // Allocate up to 15% of available cash per automated bullish signal
   const perTradeBudget = Math.max(10_000_000, Math.round(portfolio.cash * 0.15));
+  const isNonTradableMacro = (sym: string) =>
+    /شاخص\s*کل|هم.?وزن|نرخ\s*دلار|بازار\s*سهام|بورس\s*تهران/i.test(sym);
 
+  const normalizeCleanSym = (raw: unknown) =>
+    String(raw || '')
+      .replace(/^#/, '')
+      .replace(/ي/g, 'ی')
+      .replace(/ك/g, 'ک')
+      .trim();
+
+  const canQueueSymbol = (cleanSymbol: string) => {
+    if (!cleanSymbol || cleanSymbol.length < 2) return false;
+    if (isNonTradableMacro(cleanSymbol)) return false;
+    if (existingOrders.some((o) => o.sourceReportId === report.id && o.symbol === cleanSymbol)) {
+      return false;
+    }
+    if (existingOrders.some((o) => o.status === 'PENDING' && o.symbol === cleanSymbol)) {
+      return false;
+    }
+    return true;
+  };
+
+  const hotSentimentBySym = new Map<string, string>();
   for (const tickerItem of hotTickers.slice(0, 6)) {
-    const cleanSymbol = String(tickerItem.ticker || '').replace(/^#/, '').trim();
-    if (!cleanSymbol || cleanSymbol.length < 2) continue;
+    const cleanSymbol = normalizeCleanSym(tickerItem.ticker);
+    const sentiment = String(tickerItem.sentiment || '').toUpperCase();
+    if (cleanSymbol) hotSentimentBySym.set(cleanSymbol, sentiment);
 
-    // Skip macro indices that aren't directly tradable
-    if (/شاخص\s*کل|هم.?وزن|نرخ\s*دلار/i.test(cleanSymbol)) continue;
-
-    const alreadyQueuedForReport = existingOrders.some(
-      (o) => o.sourceReportId === report.id && o.symbol === cleanSymbol
-    );
-    if (alreadyQueuedForReport) continue;
-
-    const hasPendingSameSymbol = existingOrders.some(
-      (o) => o.status === 'PENDING' && o.symbol === cleanSymbol
-    );
-    if (hasPendingSameSymbol) continue;
+    if (!canQueueSymbol(cleanSymbol)) continue;
 
     const assetClass = inferAssetClassFromSymbol(cleanSymbol);
     const hasOpenPosition = openPositions.some((p) => p.symbol === cleanSymbol);
+    const isBullish = sentiment === 'BULLISH' || sentiment === 'STRONG_BULLISH';
+    const isBearish = sentiment === 'BEARISH' || sentiment === 'STRONG_BEARISH';
 
-    if (tickerItem.sentiment === 'BULLISH' && tickerItem.mentionsCount >= 1) {
+    if (isBullish && (tickerItem.mentionsCount ?? 1) >= 1) {
       await db.insert(paperSchema.paperOrders).values({
         userId,
         symbol: cleanSymbol,
@@ -645,10 +696,11 @@ export async function queueAutoSignalOrdersFromReport(
         source: 'auto_signal',
         sourceReportId: report.id,
         requestedAmount: perTradeBudget,
-        executionNote: `سفارش خودکار از سیگنال صعودی گزارش ${report.date} (${tickerItem.independentSourcesCount || 1} منبع) — در انتظار شرط حجم ۲۵٪ پس از ۱۲:۳۰`,
+        executionNote: `سفارش خودکار از سیگنال صعودی گزارش ${report.date} (${tickerItem.independentSourcesCount || 1} منبع) — در انتظار تایید حجم ۲۵٪ پس از ۱۲:۳۰`,
       });
       createdCount++;
-    } else if (tickerItem.sentiment === 'BEARISH' && hasOpenPosition) {
+      buyCreatedCount++;
+    } else if (isBearish && hasOpenPosition) {
       await db.insert(paperSchema.paperOrders).values({
         userId,
         symbol: cleanSymbol,
@@ -661,6 +713,37 @@ export async function queueAutoSignalOrdersFromReport(
         executionNote: `فروش سیگنالی خودکار از گزارش ${report.date} — در انتظار تایید حجم ۲۵٪ پس از ۱۲:۳۰`,
       });
       createdCount++;
+    }
+  }
+
+  // Fallback grounded on leadingIndustry.keyTickers when leadingIndustry & bourseSentiment are bullish
+  const industrySentiment = String(report.leadingIndustry?.sentiment || '').toUpperCase();
+  const isIndustryBullish =
+    (industrySentiment === 'BULLISH' || industrySentiment === 'STRONG_BULLISH') &&
+    Number(report.bourseSentiment?.score ?? 0) > 0;
+
+  if (buyCreatedCount === 0 && isIndustryBullish && leadingIndustryTickers.length > 0) {
+    for (const rawSym of leadingIndustryTickers.slice(0, 4)) {
+      const cleanSymbol = normalizeCleanSym(rawSym);
+      const hotSent = hotSentimentBySym.get(cleanSymbol);
+      if (hotSent && hotSent !== 'BULLISH' && hotSent !== 'STRONG_BULLISH') continue;
+      if (!canQueueSymbol(cleanSymbol)) continue;
+
+      const assetClass = inferAssetClassFromSymbol(cleanSymbol);
+      await db.insert(paperSchema.paperOrders).values({
+        userId,
+        symbol: cleanSymbol,
+        assetClass,
+        side: 'BUY',
+        status: 'PENDING',
+        source: 'auto_signal',
+        sourceReportId: report.id,
+        requestedAmount: perTradeBudget,
+        executionNote: `سفارش خودکار از نماد لیدر صنعت صعودی (${report.leadingIndustry?.name || 'بورس'}) گزارش ${report.date} — در انتظار تایید حجم ۲۵٪ پس از ۱۲:۳۰`,
+      });
+      createdCount++;
+      buyCreatedCount++;
+      if (buyCreatedCount >= 4) break;
     }
   }
 

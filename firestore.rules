@@ -45,10 +45,11 @@ service cloud.firestore {
     // Validation Blueprint: UserProfile
     function isValidUserProfile(data) {
       return data.keys().hasAll(['uid', 'displayName', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'displayName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'dismissedDefaultWebSource', 'createdAt', 'updatedAt'])
         && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 && data.uid.matches('^[a-zA-Z0-9_\\-]+$')
         && data.uid == request.auth.uid
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && (!('dismissedDefaultWebSource' in data) || data.dismissedDefaultWebSource is bool)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -97,7 +98,7 @@ service cloud.firestore {
         && data.channelUsername is string && data.channelUsername.size() >= 5 && data.channelUsername.size() <= 68 && data.channelUsername.matches('^@[a-zA-Z0-9_]{4,64}$')
         && data.channelTitle is string && data.channelTitle.size() >= 1 && data.channelTitle.size() <= 200
         && data.externalMessageId is string && data.externalMessageId.size() >= 1 && data.externalMessageId.size() <= 64 && data.externalMessageId.matches('^[a-zA-Z0-9_\\-]+$')
-        && data.text is string && data.text.size() >= 1 && data.text.size() <= 5000
+        && data.text is string && data.text.size() >= 1 && data.text.size() <= 25000
         && data.publishedAt is string && data.publishedAt.size() >= 10 && data.publishedAt.size() <= 64
         && data.fetchedAt is string && data.fetchedAt.size() >= 10 && data.fetchedAt.size() <= 64
         && data.postUrl is string && data.postUrl.size() >= 12 && data.postUrl.size() <= 256
@@ -227,8 +228,9 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'id', 'ownerId', 'sourceChannelId', 'channelHandle', 'channelTitle',
-          'title', 'url', 'publishedAt', 'daysAgo', 'hasTranscript',
+          'title', 'url', 'publishedAt', 'publishedIso', 'daysAgo', 'hasTranscript',
           'transcriptStatus', 'transcriptText', 'thumbnailUrl',
+          'marketRelevance', 'relevanceReason',
           'bourseSentiment', 'bourseScore', 'goldSentiment', 'goldScore',
           'warRiskLevel', 'analysisSummary', 'analysisSource', 'analysisDetailsJson',
           'createdAt', 'updatedAt'
@@ -242,6 +244,7 @@ service cloud.firestore {
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 300
         && data.url is string && data.url.size() >= 10 && data.url.size() <= 256
         && data.publishedAt is string && data.publishedAt.size() >= 1 && data.publishedAt.size() <= 64
+        && (!('publishedIso' in data) || (data.publishedIso is string && data.publishedIso.size() <= 64))
         && data.daysAgo is int && data.daysAgo >= 0 && data.daysAgo <= 3650
         && data.hasTranscript is bool
         && data.transcriptStatus is string && data.transcriptStatus.size() <= 32 && (data.transcriptStatus in ['verified_transcript', 'transcript_unavailable'])
@@ -252,7 +255,7 @@ service cloud.firestore {
             && ('transcriptText' in data)
             && data.transcriptText is string
             && data.transcriptText.size() >= 40
-            && data.transcriptText.size() <= 15000
+            && data.transcriptText.size() <= 120000
           )
           ||
           (
@@ -266,6 +269,8 @@ service cloud.firestore {
           )
         )
         && (!('thumbnailUrl' in data) || (data.thumbnailUrl is string && data.thumbnailUrl.size() <= 256))
+        && (!('marketRelevance' in data) || (data.marketRelevance is string && data.marketRelevance.size() <= 16 && (data.marketRelevance in ['relevant', 'irrelevant', 'pending'])))
+        && (!('relevanceReason' in data) || (data.relevanceReason is string && data.relevanceReason.size() <= 500))
         && (!('analysisSource' in data) || (data.analysisSource is string && data.analysisSource.size() <= 32 && (data.analysisSource in ['captions', 'gemini_video_url', 'manual'])))
         && (!('analysisDetailsJson' in data) || (data.analysisDetailsJson is string && data.analysisDetailsJson.size() <= 4000))
         && (!('bourseSentiment' in data) || (data.bourseSentiment is string && data.bourseSentiment.size() <= 16 && (data.bourseSentiment in ['BULLISH', 'BEARISH', 'NEUTRAL'])))
@@ -394,7 +399,7 @@ service cloud.firestore {
         && incoming().uid == existing().uid
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'dismissedDefaultWebSource', 'updatedAt']);
       allow delete: if false;
 
       // Subcollection: /users/{userId}/channels/{channelId}
@@ -494,7 +499,22 @@ service cloud.firestore {
           && incoming().ownerId == userId
           && incoming().createdAt == request.time
           && parentUserExists(userId);
-        allow update: if false;
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(reportId)
+          && isValidMarketReport(incoming())
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().date == existing().date
+          && incoming().timeRange == existing().timeRange
+          && incoming().title == existing().title
+          && incoming().executiveSummary == existing().executiveSummary
+          && incoming().actionableStrategy == existing().actionableStrategy
+          && incoming().inputSignature == existing().inputSignature
+          && incoming().generatedAt == existing().generatedAt
+          && incoming().createdAt == existing().createdAt
+          && incoming().diff(existing()).affectedKeys().hasOnly(['payloadJson'])
+          && parentUserExists(userId);
         allow delete: if isOwner(userId) && isValidId(userId) && isValidId(reportId) && existing().ownerId == request.auth.uid && parentUserExists(userId);
       }
 
@@ -548,10 +568,24 @@ service cloud.firestore {
           && incoming().sourceChannelId == existing().sourceChannelId
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly([
-            'bourseSentiment', 'bourseScore', 'goldSentiment', 'goldScore',
-            'warRiskLevel', 'analysisSummary', 'analysisSource', 'analysisDetailsJson', 'updatedAt'
-          ])
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'marketRelevance', 'relevanceReason',
+              'bourseSentiment', 'bourseScore', 'goldSentiment', 'goldScore',
+              'warRiskLevel', 'analysisSummary', 'analysisSource', 'analysisDetailsJson', 'updatedAt'
+            ])
+            ||
+            (
+              existing().transcriptStatus in ['transcript_unavailable', 'verified_transcript']
+              && incoming().transcriptStatus == 'verified_transcript'
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'hasTranscript', 'transcriptStatus', 'transcriptText',
+                'marketRelevance', 'relevanceReason',
+                'bourseSentiment', 'bourseScore', 'goldSentiment', 'goldScore',
+                'warRiskLevel', 'analysisSummary', 'analysisSource', 'analysisDetailsJson', 'updatedAt'
+              ])
+            )
+          )
           && parentUserExists(userId);
         allow delete: if isOwner(userId) && isValidId(userId) && isValidId(videoId) && existing().ownerId == request.auth.uid && parentUserExists(userId);
       }

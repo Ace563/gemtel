@@ -71,6 +71,37 @@ function exitReasonLabel(reason: PaperTradeHistoryItem['exitReason']): { text: s
   return { text: 'فروش سیگنالی', cls: 'text-blue-400' };
 }
 
+function renderExecutionNote(note?: string | null) {
+  if (!note) return <span className="text-slate-600">—</span>;
+  const hasManualTick = note.includes('[تیک دستی]');
+  const hasForce1230 = note.includes('[اجرای آزمایشی پیش از ۱۲:۳۰]');
+  const cleanText = note
+    .replaceAll('[تیک دستی]', '')
+    .replaceAll('[اجرای آزمایشی پیش از ۱۲:۳۰]', '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+
+  return (
+    <div className="space-y-1">
+      {(hasManualTick || hasForce1230) && (
+        <div className="flex flex-wrap items-center gap-2 text-[11px] font-semibold">
+          {hasManualTick && (
+            <span className="text-blue-400 border border-blue-800/70 bg-blue-950/30 px-1.5 py-0.5 rounded">
+              [تیک دستی]
+            </span>
+          )}
+          {hasForce1230 && (
+            <span className="text-amber-300 border border-amber-800/70 bg-amber-950/30 px-1.5 py-0.5 rounded">
+              [اجرای آزمایشی پیش از ۱۲:۳۰]
+            </span>
+          )}
+        </div>
+      )}
+      {cleanText && <div className="text-slate-300 leading-relaxed">{cleanText}</div>}
+    </div>
+  );
+}
+
 export const PaperTradingTab: React.FC<PaperTradingTabProps> = ({ authFetch, onToast }) => {
   const [state, setState] = useState<PaperDashboardState | null>(null);
   const [loading, setLoading] = useState(true);
@@ -1111,7 +1142,7 @@ export const PaperTradingTab: React.FC<PaperTradingTabProps> = ({ authFetch, onT
                           {ord.volumeRatio !== null ? `${(ord.volumeRatio * 100).toFixed(1)}٪` : '—'}
                         </td>
                         <td className="py-3.5 px-3 text-slate-300 max-w-xs leading-relaxed">
-                          {ord.executionNote || '—'}
+                          {renderExecutionNote(ord.executionNote)}
                         </td>
                         <td className="py-3.5 px-3">
                           {ord.status === 'PENDING' ? (
@@ -1170,7 +1201,12 @@ export const PaperTradingTab: React.FC<PaperTradingTabProps> = ({ authFetch, onT
                         <td className="py-3.5 px-3 font-mono tabular-nums text-slate-200">
                           {formatNum(item.entryPrice)} ← {formatNum(item.exitPrice)}
                         </td>
-                        <td className={`py-3.5 px-3 font-semibold ${reason.cls}`}>{reason.text}</td>
+                        <td className="py-3.5 px-3 space-y-1">
+                          <div className={`font-semibold ${reason.cls}`}>{reason.text}</div>
+                          {item.executionNote && (
+                            <div className="text-[11px]">{renderExecutionNote(item.executionNote)}</div>
+                          )}
+                        </td>
                         <td className="py-3.5 px-3 font-mono tabular-nums text-slate-400">
                           {formatRial(item.totalCommission)}
                         </td>

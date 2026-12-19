@@ -21,14 +21,17 @@ import {
   Youtube,
   Globe,
   Eye,
+  Activity,
 } from 'lucide-react';
 import type {
   DailyReport,
   MarketSentimentDetail,
   ReportTimeRange,
+  TickerRealityAlignment,
   YouTubeAnalysisSource,
 } from '../types';
 import { getTehranMarketStatus } from '../utils/bourseCalendar';
+import { safeHref } from '../utils/url';
 import { MarketCharts } from './MarketCharts';
 import type { EvidenceDrawerPayload } from './EvidenceDrawer';
 
@@ -41,6 +44,34 @@ interface DailyReportViewProps {
   onSelectTimeRange: (range: ReportTimeRange) => void;
   reportError?: string | null;
   onInspectEvidence: (payload: EvidenceDrawerPayload) => void;
+  onCompareWithMarket?: (reportId: string) => Promise<void>;
+}
+
+function formatSignedPct(val: number | null | undefined): string {
+  if (val === null || val === undefined || !Number.isFinite(val)) return '—';
+  return `${val > 0 ? '+' : ''}${val.toFixed(2)}٪`;
+}
+
+function pctColorClass(val: number | null | undefined): string {
+  if (val === null || val === undefined || !Number.isFinite(val)) return 'text-slate-400';
+  if (val > 0) return 'text-emerald-400';
+  if (val < 0) return 'text-rose-400';
+  return 'text-slate-300';
+}
+
+function alignmentDisplay(alignment: TickerRealityAlignment): { label: string; cls: string } {
+  switch (alignment) {
+    case 'ALIGNED_VOLUME_CONFIRMED':
+      return { label: 'همسو · تایید حجم', cls: 'text-emerald-400' };
+    case 'ALIGNED_WEAK_VOLUME':
+      return { label: 'همسو · حجم ضعیف', cls: 'text-amber-300' };
+    case 'DIVERGENT':
+      return { label: 'واگرایی با خبر', cls: 'text-rose-400' };
+    case 'NEUTRAL_REALITY':
+      return { label: 'نوسان خنثی', cls: 'text-slate-300' };
+    default:
+      return { label: 'ناموجود', cls: 'text-slate-500' };
+  }
 }
 
 export const DailyReportView: React.FC<DailyReportViewProps> = ({
@@ -52,11 +83,23 @@ export const DailyReportView: React.FC<DailyReportViewProps> = ({
   onSelectTimeRange,
   reportError,
   onInspectEvidence,
+  onCompareWithMarket,
 }) => {
   const [selectedReportId, setSelectedReportId] = useState<string | null>(
     reports.length > 0 ? reports[0].id : null
   );
   const [copied, setCopied] = useState(false);
+  const [comparingReportId, setComparingReportId] = useState<string | null>(null);
+
+  const handleCompareClick = async (reportId: string) => {
+    if (!onCompareWithMarket || comparingReportId) return;
+    setComparingReportId(reportId);
+    try {
+      await onCompareWithMarket(reportId);
+    } finally {
+      setComparingReportId(null);
+    }
+  };
 
   const activeReport =
     reports.find((r) => r.id === selectedReportId) || (reports.length > 0 ? reports[0] : null);
@@ -293,7 +336,27 @@ ${activeReport.actionableStrategy}
                 </h1>
               </div>
 
-              <div className="flex items-center gap-2 shrink-0">
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {onCompareWithMarket && (
+                  <button
+                    type="button"
+                    onClick={() => handleCompareClick(activeReport.id)}
+                    disabled={comparingReportId === activeReport.id}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-blue-500/40 bg-[#0B111E] hover:bg-slate-800 disabled:opacity-50 text-xs font-medium text-blue-300 transition-colors whitespace-nowrap shrink-0"
+                    title="دریافت نرخ زنده TSETMC و طلا/ارز و بررسی واگرایی گزارش"
+                  >
+                    <Activity
+                      className={`w-3.5 h-3.5 ${
+                        comparingReportId === activeReport.id ? 'animate-spin' : ''
+                      }`}
+                    />
+                    <span>
+                      {comparingReportId === activeReport.id
+                        ? 'در حال مقایسه...'
+                        : 'مقایسه زنده با بازار'}
+                    </span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={handleCopy}
@@ -428,6 +491,195 @@ ${activeReport.actionableStrategy}
               )}
             </div>
 
+            {/* Real Market Comparison & Divergence Strip */}
+            {activeReport.marketComparison ? (
+              <section className="border-b border-slate-800 pb-6 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs">
+                    <Activity className="w-4 h-4 text-blue-400 shrink-0" />
+                    <h3 className="text-sm font-bold text-white">
+                      مقایسه خبرها با داده‌های واقعی بازار (TSETMC و طلا/ارز)
+                    </h3>
+                  </div>
+                  <div className="text-[11px] font-mono tabular-nums text-slate-400 flex items-center gap-2">
+                    <span>
+                      {activeReport.marketComparison.isBourseClosed ? 'بازار سهام تعطیل' : 'وضعیت معاملاتی فعال'}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      {new Date(activeReport.marketComparison.fetchedAt).toLocaleString('fa-IR', {
+                        timeZone: 'Asia/Tehran',
+                        month: 'short',
+                        day: 'numeric',
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      })}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="bg-[#0B111E] border border-slate-800 rounded-lg p-4 grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs">
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-slate-400">
+                      <span>شاخص کل بورس</span>
+                      <span
+                        className={`font-mono tabular-nums font-bold ${pctColorClass(
+                          activeReport.marketComparison.tedpixChangePct
+                        )}`}
+                        dir="ltr"
+                      >
+                        {formatSignedPct(activeReport.marketComparison.tedpixChangePct)}
+                      </span>
+                    </div>
+                    <div className="text-[11px] font-mono tabular-nums text-slate-300">
+                      تراز:{' '}
+                      {activeReport.marketComparison.tedpixValue !== null
+                        ? Math.round(activeReport.marketComparison.tedpixValue).toLocaleString('fa-IR')
+                        : '—'}
+                    </div>
+                  </div>
+
+                  <div className="space-y-1 sm:border-r sm:border-slate-800 sm:pr-4">
+                    <div className="flex items-center justify-between text-slate-400">
+                      <span>شاخص کل هم‌وزن</span>
+                      <span
+                        className={`font-mono tabular-nums font-bold ${pctColorClass(
+                          activeReport.marketComparison.equalWeightChangePct
+                        )}`}
+                        dir="ltr"
+                      >
+                        {formatSignedPct(activeReport.marketComparison.equalWeightChangePct)}
+                      </span>
+                    </div>
+                    <div className="text-[11px] font-mono tabular-nums text-slate-300">
+                      تراز:{' '}
+                      {activeReport.marketComparison.equalWeightValue !== null
+                        ? Math.round(activeReport.marketComparison.equalWeightValue).toLocaleString('fa-IR')
+                        : '—'}
+                    </div>
+                  </div>
+
+                  <div className="space-y-1 sm:border-r sm:border-slate-800 sm:pr-4">
+                    {activeReport.marketComparison.goldFxSource === 'tgju_live' ? (
+                      <>
+                        <div className="flex items-center justify-between text-slate-400">
+                          <span>طلای ۱۸ عیار / دلار آزاد</span>
+                          <div className="flex items-center gap-2 font-mono tabular-nums font-bold" dir="ltr">
+                            <span className={pctColorClass(activeReport.marketComparison.gold18kChangePct)}>
+                              {formatSignedPct(activeReport.marketComparison.gold18kChangePct)}
+                            </span>
+                            <span className="text-slate-600">/</span>
+                            <span className={pctColorClass(activeReport.marketComparison.usdFreeChangePct)}>
+                              {formatSignedPct(activeReport.marketComparison.usdFreeChangePct)}
+                            </span>
+                          </div>
+                        </div>
+                        <div className="text-[11px] font-mono tabular-nums text-slate-300">
+                          طلا:{' '}
+                          {activeReport.marketComparison.gold18kPrice
+                            ? `${activeReport.marketComparison.gold18kPrice.toLocaleString('fa-IR')} ریال`
+                            : '—'}{' '}
+                          · دلار:{' '}
+                          {activeReport.marketComparison.usdFreePrice
+                            ? `${activeReport.marketComparison.usdFreePrice.toLocaleString('fa-IR')} ریال`
+                            : '—'}
+                        </div>
+                      </>
+                    ) : activeReport.marketComparison.goldFxSource === 'gold_etf_proxy' ? (
+                      <>
+                        <div className="flex items-center justify-between text-slate-400">
+                          <span>صندوق طلا ({activeReport.marketComparison.goldEtfSymbol || 'عیار'})</span>
+                          <span
+                            className={`font-mono tabular-nums font-bold ${pctColorClass(
+                              activeReport.marketComparison.goldEtfChangePct
+                            )}`}
+                            dir="ltr"
+                          >
+                            {formatSignedPct(activeReport.marketComparison.goldEtfChangePct)}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-slate-400">
+                          شاخص بورسی طلا (نرخ آزاد در این لحظه در دسترس نبود)
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <div className="flex items-center justify-between text-slate-400">
+                          <span>طلا و دلار آزاد</span>
+                          <span className="font-mono text-slate-500">—</span>
+                        </div>
+                        <div className="text-[11px] text-slate-400">
+                          نرخ لحظه‌ای از شبکه دریافت نشد (قابل ثبت دستی در آنالیز کانال‌ها)
+                        </div>
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                {(activeReport.marketComparison.bourseDivergence?.hasDivergence ||
+                  activeReport.marketComparison.goldDivergence?.hasDivergence) ? (
+                  <div className="space-y-2">
+                    {[
+                      activeReport.marketComparison.bourseDivergence,
+                      activeReport.marketComparison.goldDivergence,
+                    ]
+                      .filter((d) => d?.hasDivergence)
+                      .map((div, dIdx) => (
+                        <div
+                          key={dIdx}
+                          className={`bg-[#0B111E] border rounded-lg p-3.5 flex items-start gap-2.5 text-xs ${
+                            div.severity === 'HIGH'
+                              ? 'border-rose-700/70 text-rose-200'
+                              : 'border-amber-700/70 text-amber-200'
+                          }`}
+                        >
+                          <AlertTriangle
+                            className={`w-4 h-4 shrink-0 mt-0.5 ${
+                              div.severity === 'HIGH' ? 'text-rose-400' : 'text-amber-400'
+                            }`}
+                          />
+                          <div className="space-y-0.5">
+                            <div className="font-bold">{div.headline}</div>
+                            <p className="text-slate-300 leading-relaxed">{div.details}</p>
+                          </div>
+                        </div>
+                      ))}
+                  </div>
+                ) : (
+                  <div className="flex items-center gap-2 text-xs text-slate-400">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                    <span>
+                      {activeReport.marketComparison.bourseDivergence?.headline || 'عدم واگرایی حاد میان خبرها و واقعیت بازار'}
+                      {activeReport.marketComparison.goldDivergence?.headline
+                        ? ` · ${activeReport.marketComparison.goldDivergence.headline}`
+                        : ''}
+                    </span>
+                  </div>
+                )}
+              </section>
+            ) : onCompareWithMarket ? (
+              <section className="bg-[#0B111E] border border-slate-800 rounded-lg px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+                <span className="text-slate-400">
+                  این گزارش هنوز با شاخص‌های واقعی بورس، حجم معاملات نمادها و نرخ طلا/ارز مقایسه نشده است.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleCompareClick(activeReport.id)}
+                  disabled={comparingReportId === activeReport.id}
+                  className="inline-flex items-center gap-1.5 text-blue-400 hover:text-blue-300 font-semibold whitespace-nowrap shrink-0"
+                >
+                  <Activity
+                    className={`w-3.5 h-3.5 ${
+                      comparingReportId === activeReport.id ? 'animate-spin' : ''
+                    }`}
+                  />
+                  <span>
+                    {comparingReportId === activeReport.id ? 'در حال دریافت...' : 'اجرای مقایسه زنده با بازار'}
+                  </span>
+                </button>
+              </section>
+            ) : null}
+
             {/* Executive Summary */}
             <section className="space-y-2 border-b border-slate-800 pb-6">
               <h3 className="text-sm font-bold text-white">خلاصه جامع اجرایی</h3>
@@ -493,22 +745,27 @@ ${activeReport.actionableStrategy}
 
                       {sig.evidence && sig.evidence.length > 0 && (
                         <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-400">
-                          {sig.evidence.slice(0, 3).map((ev, eIdx) => (
-                            <a
-                              key={eIdx}
-                              href={ev.postUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1 text-emerald-400 hover:text-emerald-300 font-mono transition-colors"
-                              dir="ltr"
-                            >
-                              <span>
-                                {ev.channelUsername}
-                                {ev.externalMessageId ? `#${ev.externalMessageId}` : ''}
+                          {sig.evidence.slice(0, 3).map((ev, eIdx) => {
+                            const safePostUrl = safeHref(ev.postUrl);
+                            const label = `${ev.channelUsername}${ev.externalMessageId ? `#${ev.externalMessageId}` : ''}`;
+                            return safePostUrl ? (
+                              <a
+                                key={eIdx}
+                                href={safePostUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 text-emerald-400 hover:text-emerald-300 font-mono transition-colors"
+                                dir="ltr"
+                              >
+                                <span>{label}</span>
+                                <ExternalLink className="w-3 h-3" />
+                              </a>
+                            ) : (
+                              <span key={eIdx} className="font-mono text-slate-400" dir="ltr">
+                                {label}
                               </span>
-                              <ExternalLink className="w-3 h-3" />
-                            </a>
-                          ))}
+                            );
+                          })}
                         </div>
                       )}
                     </div>
@@ -544,55 +801,95 @@ ${activeReport.actionableStrategy}
               <section className="space-y-3 border-b border-slate-800 pb-6">
                 <h3 className="text-sm font-bold text-white">دیده‌بان نمادها و دارایی‌های شاخص</h3>
                 <div className="divide-y divide-slate-800">
-                  {activeReport.hotTickers.map((item, idx) => (
-                    <div
-                      key={idx}
-                      className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
-                    >
-                      <div className="space-y-1">
-                        <div className="flex items-center gap-2">
-                          <span className="font-mono font-bold text-blue-400 text-sm">#{item.ticker}</span>
-                          {item.name && <span className="text-slate-300">{item.name}</span>}
-                          <span aria-hidden="true" className="text-slate-600">·</span>
-                          <span
-                            className={
-                              item.sentiment === 'BULLISH'
-                                ? 'text-emerald-400 font-semibold'
-                                : item.sentiment === 'BEARISH'
-                                ? 'text-rose-400 font-semibold'
-                                : 'text-slate-300 font-semibold'
-                            }
-                          >
-                            {item.sentiment}
-                          </span>
+                  {activeReport.hotTickers.map((item, idx) => {
+                    const cleanTicker = item.ticker.trim().replace(/^#/, '');
+                    const marketTick = activeReport.marketComparison?.tickerComparisons?.find(
+                      (tc) => tc.ticker === cleanTicker || tc.ticker === item.ticker.trim()
+                    );
+                    const alignInfo = marketTick ? alignmentDisplay(marketTick.alignment) : null;
+                    return (
+                      <div
+                        key={idx}
+                        className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+                      >
+                        <div className="space-y-1.5">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-mono font-bold text-blue-400 text-sm">#{item.ticker}</span>
+                            {item.name && <span className="text-slate-300">{item.name}</span>}
+                            <span aria-hidden="true" className="text-slate-600">·</span>
+                            <span
+                              className={
+                                item.sentiment === 'BULLISH'
+                                  ? 'text-emerald-400 font-semibold'
+                                  : item.sentiment === 'BEARISH'
+                                  ? 'text-rose-400 font-semibold'
+                                  : 'text-slate-300 font-semibold'
+                              }
+                            >
+                              {item.sentiment}
+                            </span>
+                            {marketTick && alignInfo && (
+                              <>
+                                <span aria-hidden="true" className="text-slate-600">·</span>
+                                <span className={`font-semibold ${alignInfo.cls}`} title={marketTick.alignmentNote}>
+                                  {alignInfo.label}
+                                </span>
+                              </>
+                            )}
+                          </div>
+                          <p className="text-slate-400 leading-relaxed">{item.keyReason}</p>
+                          {marketTick && marketTick.source === 'tsetmc_live' && marketTick.lastPrice !== null && (
+                            <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono tabular-nums text-slate-300">
+                              <span>آخرین قیمت: {marketTick.lastPrice.toLocaleString('fa-IR')} ریال</span>
+                              <span aria-hidden="true" className="text-slate-600">·</span>
+                              <span className={pctColorClass(marketTick.changePct)} dir="ltr">
+                                {formatSignedPct(marketTick.changePct)}
+                              </span>
+                              {marketTick.volumeRatio !== null && (
+                                <>
+                                  <span aria-hidden="true" className="text-slate-600">·</span>
+                                  <span
+                                    className={
+                                      marketTick.volumeRatio >= 1
+                                        ? 'text-emerald-400'
+                                        : marketTick.volumeRatio >= 0.8
+                                          ? 'text-slate-300'
+                                          : 'text-amber-300'
+                                    }
+                                  >
+                                    حجم {marketTick.volumeRatio.toFixed(2)}× میانگین ۲۰ روزه
+                                  </span>
+                                </>
+                              )}
+                            </div>
+                          )}
                         </div>
-                        <p className="text-slate-400 leading-relaxed">{item.keyReason}</p>
-                      </div>
 
-                      <div className="flex items-center gap-3 shrink-0">
-                        <span className="font-mono tabular-nums text-slate-400">
-                          {item.mentionsCount} تکرار · {item.independentSourcesCount || 1} منبع
-                        </span>
-                        {item.sources && item.sources.length > 0 && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onInspectEvidence({
-                                title: `شواهد نماد #${item.ticker}`,
-                                subtitle: item.keyReason,
-                                signalLabel: item.sentiment,
-                                evidence: item.sources || [],
-                              })
-                            }
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-slate-700 bg-[#0B111E] hover:bg-slate-800 text-slate-200 transition-colors whitespace-nowrap shrink-0"
-                          >
-                            <Eye className="w-3 h-3 text-blue-400" />
-                            <span>مدارک</span>
-                          </button>
-                        )}
+                        <div className="flex items-center gap-3 shrink-0">
+                          <span className="font-mono tabular-nums text-slate-400">
+                            {item.mentionsCount} تکرار · {item.independentSourcesCount || 1} منبع
+                          </span>
+                          {item.sources && item.sources.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onInspectEvidence({
+                                  title: `شواهد نماد #${item.ticker}`,
+                                  subtitle: item.keyReason,
+                                  signalLabel: item.sentiment,
+                                  evidence: item.sources || [],
+                                })
+                              }
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-slate-700 bg-[#0B111E] hover:bg-slate-800 text-slate-200 transition-colors whitespace-nowrap shrink-0"
+                            >
+                              <Eye className="w-3 h-3 text-blue-400" />
+                              <span>مدارک</span>
+                            </button>
+                          )}
+                        </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </section>
             )}
@@ -653,17 +950,20 @@ ${activeReport.actionableStrategy}
                       </div>
                       <div className="flex items-center gap-2 text-slate-400 font-mono">
                         <span>{formatYtSource(ys.analysisSource)}</span>
-                        {ys.videoUrl && (
-                          <a
-                            href={ys.videoUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="text-blue-400 hover:text-blue-300 inline-flex items-center gap-1"
-                          >
-                            <span>لینک</span>
-                            <ExternalLink className="w-3 h-3" />
-                          </a>
-                        )}
+                        {(() => {
+                          const safeVideoUrl = safeHref(ys.videoUrl);
+                          return safeVideoUrl ? (
+                            <a
+                              href={safeVideoUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="text-blue-400 hover:text-blue-300 inline-flex items-center gap-1"
+                            >
+                              <span>لینک</span>
+                              <ExternalLink className="w-3 h-3" />
+                            </a>
+                          ) : null;
+                        })()}
                       </div>
                     </div>
                   ))}
@@ -688,17 +988,20 @@ ${activeReport.actionableStrategy}
                       </div>
                       <div className="flex items-center gap-2 text-slate-400 font-mono">
                         <span dir="ltr">{wa.sourceDomain}</span>
-                        {wa.articleUrl && (
-                          <a
-                            href={wa.articleUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="text-emerald-400 hover:text-emerald-300 inline-flex items-center gap-1"
-                          >
-                            <span>مطالعه</span>
-                            <ExternalLink className="w-3 h-3" />
-                          </a>
-                        )}
+                        {(() => {
+                          const safeArticleUrl = safeHref(wa.articleUrl);
+                          return safeArticleUrl ? (
+                            <a
+                              href={safeArticleUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="text-emerald-400 hover:text-emerald-300 inline-flex items-center gap-1"
+                            >
+                              <span>مطالعه</span>
+                              <ExternalLink className="w-3 h-3" />
+                            </a>
+                          ) : null;
+                        })()}
                       </div>
                     </div>
                   ))}

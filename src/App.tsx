@@ -17,6 +17,7 @@ import {
   Award,
   Globe,
   Briefcase,
+  MessageSquare,
 } from 'lucide-react';
 import type {
   AutoScheduleConfig,
@@ -43,6 +44,7 @@ import { PaperTradingTab } from './components/PaperTradingTab';
 import { SchedulerPanel } from './components/SchedulerPanel';
 import { EvidenceDrawer, type EvidenceDrawerPayload } from './components/EvidenceDrawer';
 import { ChannelAnalyticsTab } from './components/ChannelAnalyticsTab';
+import { AnalystChatTab } from './components/AnalystChatTab';
 import {
   auth,
   onAuthStateChanged,
@@ -53,6 +55,7 @@ import {
 
 type ActiveTab =
   | 'reports'
+  | 'assistant'
   | 'analytics'
   | 'paper'
   | 'messages'
@@ -63,6 +66,7 @@ type ActiveTab =
 
 const TAB_LABELS: Record<ActiveTab, string> = {
   reports: 'گزارش‌های تحلیلی',
+  assistant: 'دستیار تحلیلی و ویس',
   analytics: 'تحلیل و امتیاز کانال‌ها',
   paper: 'سبد آزمایشی',
   messages: 'پیام‌های تلگرام',
@@ -104,6 +108,7 @@ export default function App() {
   const [authReady, setAuthReady] = useState(false);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [accessDeniedError, setAccessDeniedError] = useState<string | null>(null);
   const [signingIn, setSigningIn] = useState(false);
 
   const showToast = useCallback((msg: string) => {
@@ -119,11 +124,24 @@ export default function App() {
     const idToken = await currentUser.getIdToken();
     const headers = new Headers(init.headers || {});
     headers.set('Authorization', `Bearer ${idToken}`);
-    return fetch(url, {
+    const res = await fetch(url, {
       ...init,
       headers,
       credentials: 'same-origin',
     });
+    if (res.status === 403) {
+      try {
+        const body = await res.clone().json();
+        if (body?.code === 'EMAIL_NOT_ALLOWED') {
+          setAccessDeniedError(
+            body.error || 'این ایمیل در فهرست کاربران مجاز سامانه قرار ندارد.'
+          );
+        }
+      } catch {
+        // Ignore non-JSON 403 bodies
+      }
+    }
+    return res;
   }, []);
 
   const fetchData = useCallback(async () => {
@@ -143,6 +161,11 @@ export default function App() {
           authFetch('/api/jobs/state'),
           authFetch('/api/jobs/auto/overview'),
         ]);
+
+      const responses = [msgRes, chRes, repRes, statRes, webSrcRes, webArtRes, ytChRes, ytVidRes, jobRes, autoRes];
+      if (responses.some((r) => r.status === 403)) {
+        return;
+      }
 
       const [
         msgData,
@@ -189,6 +212,7 @@ export default function App() {
     const unsub = onAuthStateChanged(auth, (user) => {
       setFirebaseUser(user);
       setAuthReady(true);
+      setAccessDeniedError(null);
       if (user && !user.emailVerified) {
         setAuthError('ایمیل حساب گوگل شما تایید نشده است. لطفاً با یک حساب تاییدشده وارد شوید.');
       } else {
@@ -201,24 +225,53 @@ export default function App() {
   useEffect(() => {
     if (authReady && firebaseUser && firebaseUser.emailVerified) {
       fetchData();
+
+      const runCatchupCycle = async (announceIfOnlyEmptySync = false) => {
+        try {
+          const res = await authFetch('/api/jobs/auto/catchup', { method: 'POST' });
+          if (res.status === 403) return;
+          const data = await res.json();
+          if (data?.overview) setAutoOverview(data.overview);
+          const executed = Array.isArray(data?.executed) ? data.executed : [];
+          const succeeded = executed.filter((e: any) => e.success);
+          if (succeeded.length > 0) {
+            const hasReport = succeeded.some((e: any) => Boolean(e.reportId));
+            const totalMsgs = succeeded.reduce(
+              (acc: number, e: any) => acc + Number(e.newMessagesCount || 0),
+              0
+            );
+            const totalArticles = succeeded.reduce(
+              (acc: number, e: any) => acc + Number(e.newWebArticlesCount || 0),
+              0
+            );
+            if (hasReport) {
+              showToast('تحلیل خودکار زمان‌بندی‌شده سررسید تکمیل و ذخیره شد.');
+            } else if (totalMsgs > 0 || totalArticles > 0 || announceIfOnlyEmptySync) {
+              showToast(
+                `همگام‌سازی خودکار اخبار انجام شد (${totalMsgs} پیام و ${totalArticles} مقاله جدید).`
+              );
+            }
+            await fetchData();
+          }
+        } catch {
+          // Silent background catchup
+        }
+      };
+
       if (catchupTriggeredUidRef.current !== firebaseUser.uid) {
         catchupTriggeredUidRef.current = firebaseUser.uid;
-        void (async () => {
-          try {
-            const res = await authFetch('/api/jobs/auto/catchup', { method: 'POST' });
-            const data = await res.json();
-            if (data?.overview) setAutoOverview(data.overview);
-            if (Array.isArray(data?.executed) && data.executed.some((e: any) => e.success)) {
-              showToast('تحلیل خودکار زمان‌بندی‌شده سررسید تکمیل و ذخیره شد.');
-              await fetchData();
-            }
-          } catch {
-            // Silent background catchup
-          }
-        })();
+        void runCatchupCycle(false);
       }
+
+      const intervalId = window.setInterval(() => {
+        if (typeof document !== 'undefined' && document.hidden) return;
+        void runCatchupCycle(false);
+      }, 15 * 60 * 1000);
+
+      return () => window.clearInterval(intervalId);
     } else if (authReady && !firebaseUser) {
       catchupTriggeredUidRef.current = null;
+      setAccessDeniedError(null);
       setMessages([]);
       setChannels([]);
       setReports([]);
@@ -235,6 +288,7 @@ export default function App() {
   const handleGoogleLogin = async () => {
     setSigningIn(true);
     setAuthError(null);
+    setAccessDeniedError(null);
     try {
       const user = await signInWithGooglePopup();
       if (user && !user.emailVerified) {
@@ -252,11 +306,15 @@ export default function App() {
     try {
       const res = await authFetch('/api/channels/sync-all', { method: 'POST' });
       const data = await res.json();
-      showToast(
-        data.message ||
-          `همگام‌سازی انجام شد: ${data.newCount ?? 0} پیام جدید، ${data.duplicateCount ?? 0} تکراری`
-      );
-      await fetchData();
+      if (!res.ok || data?.success === false) {
+        showToast(data?.error || data?.message || 'خطا در همگام‌سازی کانال‌های تلگرام');
+      } else {
+        showToast(
+          data.message ||
+            `همگام‌سازی انجام شد: ${data.newCount ?? 0} پیام جدید، ${data.duplicateCount ?? 0} تکراری`
+        );
+        await fetchData();
+      }
     } catch {
       showToast('خطا در دریافت پیام‌ها از تلگرام');
     } finally {
@@ -524,24 +582,52 @@ export default function App() {
     }
   };
 
-  const handleAnalyzeYTVideo = async (id: string) => {
+  const handleAnalyzeYTVideo = async (id: string, forceAnalyze = false) => {
     try {
-      const res = await authFetch(`/api/youtube/videos/${id}/analyze`, { method: 'POST' });
+      const res = await authFetch(`/api/youtube/videos/${id}/analyze`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ forceAnalyze }),
+      });
       const data = await res.json();
-      if (data.success && data.analysis) {
-        setYtVideos((prev) =>
-          prev.map((v) =>
-            v.id === id
-              ? { ...v, analysis: data.analysis, analysisSource: data.analysisSource || v.analysisSource }
-              : v
-          )
-        );
+      if (data.success) {
+        if (data.video) {
+          setYtVideos((prev) => prev.map((v) => (v.id === id ? { ...v, ...data.video } : v)));
+        } else if (data.analysis) {
+          setYtVideos((prev) =>
+            prev.map((v) =>
+              v.id === id
+                ? { ...v, analysis: data.analysis, analysisSource: data.analysisSource || v.analysisSource }
+                : v
+            )
+          );
+        }
         showToast(data.message || 'تحلیل ویدیوی یوتیوب بروزرسانی شد.');
       } else {
         showToast(data.error || 'خطا در تحلیل ویدیو');
       }
     } catch {
       showToast('خطا در تحلیل ویدیوی یوتیوب');
+    }
+  };
+
+  const handleRefreshYTCaptions = async (id?: string) => {
+    try {
+      const endpoint = id ? `/api/youtube/videos/${id}/refresh-captions` : '/api/youtube/refresh-captions';
+      const res = await authFetch(endpoint, { method: 'POST' });
+      const data = await res.json();
+      if (!data.success) {
+        showToast(data.error || 'خطا در بازخوانی زیرنویس یوتیوب');
+        return;
+      }
+      if (id && data.video) {
+        setYtVideos((prev) => prev.map((v) => (v.id === id ? { ...v, ...data.video } : v)));
+      } else if (!id && data.upgradedCount > 0) {
+        await fetchData();
+      }
+      showToast(data.message || 'بررسی زیرنویس انجام شد.');
+    } catch {
+      showToast('خطا در ارتباط با سرور برای بازخوانی زیرنویس');
     }
   };
 
@@ -621,6 +707,31 @@ export default function App() {
       showToast(errText);
     } finally {
       setGeneratingReport(false);
+    }
+  };
+
+  const handleCompareReportWithMarket = async (reportId: string): Promise<void> => {
+    try {
+      const res = await authFetch(`/api/reports/${encodeURIComponent(reportId)}/market-comparison`, {
+        method: 'POST',
+      });
+      const rawText = await res.text();
+      let data: any = null;
+      try {
+        data = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        data = null;
+      }
+      if (!res.ok || !data?.success || !data?.report) {
+        showToast(data?.error || 'دریافت داده‌های مقایسه بازار ناموفق بود.');
+        return;
+      }
+      setReports((prev) =>
+        prev.map((r) => (r.id === data.report.id ? data.report : r))
+      );
+      showToast(data.message || 'گزارش با داده‌های واقعی بازار مقایسه شد.');
+    } catch {
+      showToast('خطا در ارتباط با سرور هنگام مقایسه با بازار واقعی.');
     }
   };
 
@@ -704,11 +815,17 @@ export default function App() {
       if (data?.overview) setAutoOverview(data.overview);
       if (data?.jobState) setJobState(data.jobState);
       if (data?.success) {
-        showToast(
-          data.reportId
-            ? `تحلیل زمان‌بندی‌شده تکمیل شد (گزارش ${data.reportId})`
-            : data.message || 'اجرای زمان‌بندی‌شده تکمیل شد.'
-        );
+        if (data.reportId) {
+          showToast(`تحلیل زمان‌بندی‌شده تکمیل شد (گزارش ${data.reportId})`);
+        } else if (scheduleType === 'news_sync' && !data.skippedAlreadyExecuted) {
+          showToast(
+            `همگام‌سازی دوره‌ای اخبار تکمیل شد (${Number(data.newMessagesStored || 0)} پیام و ${Number(
+              data.newWebArticlesStored || 0
+            )} مقاله جدید).`
+          );
+        } else {
+          showToast(data.message || 'اجرای زمان‌بندی‌شده تکمیل شد.');
+        }
         await fetchData();
       } else {
         showToast(data?.error || 'خطا در اجرای زمان‌بندی‌شده');
@@ -749,12 +866,12 @@ export default function App() {
     }
   };
 
-  const handleAddManualMessage = async (payload: {
+  const saveChannelMessage = async (payload: {
     channel: string;
     channelTitle: string;
     text: string;
     autoAnalyze: boolean;
-  }) => {
+  }): Promise<boolean> => {
     try {
       const res = await authFetch('/api/telegram/messages', {
         method: 'POST',
@@ -766,12 +883,23 @@ export default function App() {
         setMessages((prev) => [data.message, ...prev]);
         showToast('پیام با موفقیت در Firestore ثبت شد.');
         await fetchData();
-      } else {
-        showToast(data.error || 'خطا در ثبت پیام');
+        return true;
       }
+      showToast(data.error || 'خطا در ثبت پیام');
+      return false;
     } catch {
       showToast('خطا در ثبت پیام');
+      return false;
     }
+  };
+
+  const handleAddManualMessage = async (payload: {
+    channel: string;
+    channelTitle: string;
+    text: string;
+    autoAnalyze: boolean;
+  }): Promise<void> => {
+    await saveChannelMessage(payload);
   };
 
   // Auth loading state
@@ -831,6 +959,45 @@ export default function App() {
     );
   }
 
+  if (accessDeniedError) {
+    return (
+      <div className="min-h-screen bg-[#0B111E] text-slate-100 flex items-center justify-center p-6">
+        <div className="max-w-md w-full bg-[#111827] border border-rose-800 rounded-xl p-8 space-y-5">
+          <div className="space-y-2">
+            <div className="inline-flex items-center gap-2 text-xs text-rose-400 font-semibold">
+              <ShieldAlert className="w-4 h-4" />
+              <span>عدم دسترسی حساب کاربری</span>
+            </div>
+            <h1 className="text-lg font-bold text-white">حساب شما در فهرست مجاز نیست</h1>
+            <p className="text-xs text-slate-300 leading-relaxed">{accessDeniedError}</p>
+            {firebaseUser.email && (
+              <div
+                className="text-xs font-mono text-slate-400 border border-slate-800 bg-[#0B111E] rounded-lg px-3 py-2 truncate"
+                dir="ltr"
+              >
+                {firebaseUser.email}
+              </div>
+            )}
+          </div>
+
+          <div className="border-t border-slate-800 pt-4">
+            <button
+              type="button"
+              onClick={() => {
+                setAccessDeniedError(null);
+                void signOutUser();
+              }}
+              className="w-full flex items-center justify-center gap-2 bg-slate-800 hover:bg-slate-700 text-white px-4 py-2.5 rounded-lg text-xs font-semibold transition-colors"
+            >
+              <LogOut className="w-4 h-4" />
+              <span>خروج و تغییر حساب گوگل</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   const latestReport = reports[0] || stats?.latestReport;
   const bourseSent = latestReport?.bourseSentiment;
   const goldSent = latestReport?.goldSentiment;
@@ -838,6 +1005,7 @@ export default function App() {
 
   const navItems: Array<{ id: ActiveTab; label: string; count?: number; Icon: React.ElementType }> = [
     { id: 'reports', label: 'گزارش‌های تحلیلی', count: reports.length, Icon: Sparkles },
+    { id: 'assistant', label: 'دستیار تحلیلی و ویس', Icon: MessageSquare },
     { id: 'analytics', label: 'تحلیل و امتیاز کانال‌ها', Icon: Award },
     { id: 'paper', label: 'سبد آزمایشی', Icon: Briefcase },
     { id: 'messages', label: 'پیام‌های تلگرام', count: messages.length, Icon: Activity },
@@ -1146,6 +1314,16 @@ export default function App() {
               onSelectTimeRange={setSelectedTimeRange}
               reportError={reportError}
               onInspectEvidence={setEvidencePayload}
+              onCompareWithMarket={handleCompareReportWithMarket}
+            />
+          )}
+
+          {activeTab === 'assistant' && (
+            <AnalystChatTab
+              authFetch={authFetch}
+              channels={channels}
+              onToast={showToast}
+              onSaveAudioAsMessage={saveChannelMessage}
             />
           )}
 
@@ -1206,6 +1384,7 @@ export default function App() {
               onSyncChannel={handleSyncYTChannel}
               onSyncAllChannels={handleSyncAllYTChannels}
               onAnalyzeVideo={handleAnalyzeYTVideo}
+              onRefreshCaptions={handleRefreshYTCaptions}
               onAddManualTranscript={handleAddManualYTTranscript}
               onRefresh={fetchData}
             />
@@ -1215,6 +1394,7 @@ export default function App() {
             <SchedulerPanel
               jobState={jobState}
               autoOverview={autoOverview}
+              currentUserUid={firebaseUser?.uid || ''}
               loading={loading}
               running={runningScheduledJob}
               runningScheduleType={runningScheduleType}

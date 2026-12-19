@@ -210,6 +210,7 @@ export const paperTradesHistory = pgTable('paper_trades_history', {
   netPnl: real('net_pnl').notNull(),
   netPnlPct: real('net_pnl_pct').notNull(),
   exitReason: text('exit_reason').notNull(), // 'TAKE_PROFIT' | 'STOP_LOSS' | 'SIGNAL_SELL'
+  executionNote: text('execution_note'),
   openedAt: timestamp('opened_at').notNull(),
   closedAt: timestamp('closed_at').defaultNow().notNull(),
 });
@@ -220,6 +221,8 @@ export const autoScheduleConfigs = pgTable('auto_schedule_configs', {
     .notNull()
     .unique()
     .references(() => users.uid, { onDelete: 'cascade' }),
+  newsSyncEnabled: boolean('news_sync_enabled').default(true).notNull(),
+  newsSyncIntervalHours: integer('news_sync_interval_hours').default(3).notNull(),
   dailyEnabled: boolean('daily_enabled').default(true).notNull(),
   dailyHour: integer('daily_hour').default(22).notNull(),
   dailyMinute: integer('daily_minute').default(0).notNull(),
@@ -267,6 +270,34 @@ export const autoScheduleRuns = pgTable(
   })
 );
 
+export const chatSessions = pgTable('chat_sessions', {
+  id: serial('id').primaryKey(),
+  userId: text('user_id')
+    .notNull()
+    .references(() => users.uid, { onDelete: 'cascade' }),
+  title: text('title').notNull(),
+  rolePreset: text('role_preset').default('bourse_analyst').notNull(),
+  modelName: text('model_name').default('gemini-4-hydrogen').notNull(),
+  contextScopeJson: text('context_scope_json').default('{}').notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export const chatMessages = pgTable('chat_messages', {
+  id: serial('id').primaryKey(),
+  sessionId: integer('session_id')
+    .notNull()
+    .references(() => chatSessions.id, { onDelete: 'cascade' }),
+  userId: text('user_id')
+    .notNull()
+    .references(() => users.uid, { onDelete: 'cascade' }),
+  role: text('role').notNull(), // 'user' | 'model'
+  content: text('content').notNull(),
+  modelUsed: text('model_used'),
+  contextSummary: text('context_summary'),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
 export const usersRelations = relations(users, ({ many }) => ({
   marketSnapshots: many(marketSnapshots),
   channelEvaluations: many(channelEvaluations),
@@ -277,5 +308,6 @@ export const usersRelations = relations(users, ({ many }) => ({
   paperTradesHistory: many(paperTradesHistory),
   autoScheduleConfigs: many(autoScheduleConfigs),
   autoScheduleRuns: many(autoScheduleRuns),
+  chatSessions: many(chatSessions),
 }));
 

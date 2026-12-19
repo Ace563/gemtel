@@ -39,18 +39,60 @@ function isPrivateOrReservedIpv4(ip: string): boolean {
   return false;
 }
 
+function expandIpv6ToWords(ip: string): number[] | null {
+  const clean = ip.replace(/^\[|\]$/g, '').split('%')[0].toLowerCase();
+  // Convert trailing embedded IPv4 (e.g., ::ffff:127.0.0.1) into 2 hex words
+  const lastColon = clean.lastIndexOf(':');
+  let normalized = clean;
+  if (lastColon !== -1 && clean.slice(lastColon + 1).includes('.')) {
+    const ipv4Part = clean.slice(lastColon + 1);
+    if (!net.isIPv4(ipv4Part)) return null;
+    const octets = ipv4Part.split('.').map(Number);
+    const w1 = ((octets[0] << 8) | octets[1]).toString(16);
+    const w2 = ((octets[2] << 8) | octets[3]).toString(16);
+    normalized = `${clean.slice(0, lastColon + 1)}${w1}:${w2}`;
+  }
+
+  const parts = normalized.split('::');
+  if (parts.length > 2) return null;
+  const head = parts[0] ? parts[0].split(':').filter(Boolean) : [];
+  const tail = parts.length === 2 && parts[1] ? parts[1].split(':').filter(Boolean) : [];
+  const missing = 8 - (head.length + tail.length);
+  if ((parts.length === 1 && missing !== 0) || (parts.length === 2 && missing < 0)) return null;
+
+  const groups = [...head, ...Array(Math.max(0, missing)).fill('0'), ...tail];
+  if (groups.length !== 8) return null;
+  const words = groups.map((g) => parseInt(g, 16));
+  if (words.some((w) => !Number.isInteger(w) || w < 0 || w > 0xffff)) return null;
+  return words;
+}
+
 function isPrivateOrReservedIp(ip: string): boolean {
   const clean = ip.replace(/^\[|\]$/g, '').split('%')[0].toLowerCase();
   if (net.isIPv4(clean)) {
     return isPrivateOrReservedIpv4(clean);
   }
   if (net.isIPv6(clean)) {
-    if (clean === '::' || clean === '::1') return true;
-    if (clean.startsWith('fe80:') || clean.startsWith('fc') || clean.startsWith('fd')) return true;
-    if (clean.startsWith('::ffff:')) {
-      const mapped = clean.slice(7);
-      if (net.isIPv4(mapped)) return isPrivateOrReservedIpv4(mapped);
+    const words = expandIpv6ToWords(clean);
+    if (!words) return true;
+    const isZeroPrefix = words.slice(0, 6).every((w) => w === 0);
+    // :: (unspecified) or ::1 (loopback)
+    if (isZeroPrefix && words[6] === 0 && (words[7] === 0 || words[7] === 1)) return true;
+    // IPv4-mapped ::ffff:a.b.c.d or hex ::ffff:w6:w7, or IPv4-compatible ::a.b.c.d
+    if (words.slice(0, 5).every((w) => w === 0) && (words[5] === 0xffff || words[5] === 0)) {
+      const mappedIpv4 = `${(words[6] >> 8) & 0xff}.${words[6] & 0xff}.${(words[7] >> 8) & 0xff}.${words[7] & 0xff}`;
+      return isPrivateOrReservedIpv4(mappedIpv4);
     }
+    // NAT64 well-known prefix 64:ff9b::/96 -> embedded IPv4 in last 32 bits
+    if (words[0] === 0x0064 && words[1] === 0xff9b && words[2] === 0 && words[3] === 0 && words[4] === 0 && words[5] === 0) {
+      const nat64Ipv4 = `${(words[6] >> 8) & 0xff}.${words[6] & 0xff}.${(words[7] >> 8) & 0xff}.${words[7] & 0xff}`;
+      return isPrivateOrReservedIpv4(nat64Ipv4);
+    }
+    // Unique local fc00::/7, link-local fe80::/10, deprecated site-local fec0::/10, multicast ff00::/8
+    if ((words[0] & 0xfe00) === 0xfc00) return true;
+    if ((words[0] & 0xffc0) === 0xfe80) return true;
+    if ((words[0] & 0xffc0) === 0xfec0) return true;
+    if ((words[0] & 0xff00) === 0xff00) return true;
     return false;
   }
   return true;
@@ -137,20 +179,46 @@ export async function fetchPublicText(
       throw new Error(`سایت کد خطای ${res.status} برگرداند.`);
     }
 
-    const buf = await res.arrayBuffer();
-    if (buf.byteLength > maxBytes) {
-      const sliced = Buffer.from(buf).subarray(0, maxBytes).toString('utf-8');
+    const contentType = res.headers.get('content-type') || '';
+    if (!res.body) {
+      const text = await res.text();
       return {
-        text: sliced,
+        text: text.slice(0, maxBytes),
         finalUrl: safeUrl.toString(),
-        contentType: res.headers.get('content-type') || '',
+        contentType,
       };
     }
 
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        const remaining = maxBytes - totalBytes;
+        if (remaining <= 0) {
+          await reader.cancel().catch(() => undefined);
+          break;
+        }
+        if (value.byteLength >= remaining) {
+          chunks.push(value.subarray(0, remaining));
+          totalBytes += remaining;
+          await reader.cancel().catch(() => undefined);
+          break;
+        }
+        chunks.push(value);
+        totalBytes += value.byteLength;
+      }
+    } finally {
+      reader.releaseLock();
+    }
+
     return {
-      text: Buffer.from(buf).toString('utf-8'),
+      text: Buffer.concat(chunks, totalBytes).toString('utf-8'),
       finalUrl: safeUrl.toString(),
-      contentType: res.headers.get('content-type') || '',
+      contentType,
     };
   }
 
@@ -444,15 +512,22 @@ async function fetchFromWpJson(
 
   const results: ExtractedWebArticleCandidate[] = [];
   for (const post of posts.slice(0, limit)) {
-    const link = String(post?.link || '').trim();
+    const rawLink = String(post?.link || '').trim();
+    let safeLink = '';
+    try {
+      const u = new URL(rawLink, base.origin);
+      if (u.protocol === 'http:' || u.protocol === 'https:') safeLink = u.toString();
+    } catch {
+      safeLink = '';
+    }
     const title = stripHtmlToCleanText(String(post?.title?.rendered || ''), 320);
     const rawHtml = String(post?.content?.rendered || post?.excerpt?.rendered || '');
     const contentText = stripHtmlToCleanText(rawHtml, 19000);
-    if (!link || !title || contentText.length < 40) continue;
+    if (!safeLink || !title || contentText.length < 40) continue;
 
     results.push({
       title,
-      url: link,
+      url: safeLink,
       publishedAt: normalizeIsoDate(post?.date_gmt || post?.date),
       contentText,
       contentHash: computeWebContentHash(contentText),
@@ -476,7 +551,16 @@ async function fetchFromRssFeed(feedUrl: string, limit = 10): Promise<ExtractedW
     const titleRaw = block.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] || '';
     const linkAttr = block.match(/<link[^>]+href=["']([^"']+)["']/i)?.[1];
     const linkTag = block.match(/<link[^>]*>([\s\S]*?)<\/link>/i)?.[1];
-    const link = decodeHtmlEntities((linkAttr || linkTag || '').trim());
+    const rawLink = decodeHtmlEntities((linkAttr || linkTag || '').trim());
+    let link = '';
+    try {
+      const parsedLink = new URL(rawLink, feedUrl);
+      if (parsedLink.protocol === 'http:' || parsedLink.protocol === 'https:') {
+        link = parsedLink.toString();
+      }
+    } catch {
+      link = '';
+    }
     const pubRaw =
       block.match(/<pubDate[^>]*>([\s\S]*?)<\/pubDate>/i)?.[1] ||
       block.match(/<published[^>]*>([\s\S]*?)<\/published>/i)?.[1] ||

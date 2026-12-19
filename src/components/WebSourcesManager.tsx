@@ -16,6 +16,7 @@ import {
   Search,
 } from 'lucide-react';
 import type { MarketCategory, WebArticle, WebSource } from '../types';
+import { safeHref } from '../utils/url';
 
 interface WebSourcesManagerProps {
   sources: WebSource[];
@@ -346,16 +347,23 @@ export const WebSourcesManager: React.FC<WebSourcesManagerProps> = ({
                             <span>آخرین بروزرسانی: {formatPublishedLabel(src.lastSync)}</span>
                           </>
                         )}
-                        <span aria-hidden="true">·</span>
-                        <a
-                          href={src.url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="text-blue-400 hover:text-blue-300 inline-flex items-center gap-1"
-                        >
-                          <span>بازدید صفحه</span>
-                          <ExternalLink className="w-3 h-3" />
-                        </a>
+                        {(() => {
+                          const safeSrcUrl = safeHref(src.url);
+                          return safeSrcUrl ? (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <a
+                                href={safeSrcUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="text-blue-400 hover:text-blue-300 inline-flex items-center gap-1"
+                              >
+                                <span>بازدید صفحه</span>
+                                <ExternalLink className="w-3 h-3" />
+                              </a>
+                            </>
+                          ) : null;
+                        })()}
                       </div>
                     </div>
 
@@ -487,15 +495,20 @@ export const WebSourcesManager: React.FC<WebSourcesManagerProps> = ({
                         <Clock className="w-3.5 h-3.5" />
                         <span>{formatPublishedLabel(art.publishedAt)}</span>
                       </span>
-                      <a
-                        href={art.url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 text-blue-400 hover:text-blue-300 transition-colors"
-                      >
-                        <span>لینک مقاله</span>
-                        <ExternalLink className="w-3 h-3" />
-                      </a>
+                      {(() => {
+                        const safeArtUrl = safeHref(art.url);
+                        return safeArtUrl ? (
+                          <a
+                            href={safeArtUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 text-blue-400 hover:text-blue-300 transition-colors"
+                          >
+                            <span>لینک مقاله</span>
+                            <ExternalLink className="w-3 h-3" />
+                          </a>
+                        ) : null;
+                      })()}
                     </div>
                   </div>
 
@@ -616,16 +629,23 @@ export const WebSourcesManager: React.FC<WebSourcesManagerProps> = ({
                   <span>{viewingArticle.sourceTitle}</span>
                   <span aria-hidden="true">·</span>
                   <span>{formatPublishedLabel(viewingArticle.publishedAt)}</span>
-                  <span aria-hidden="true">·</span>
-                  <a
-                    href={viewingArticle.url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="text-blue-400 hover:text-blue-300 inline-flex items-center gap-1"
-                  >
-                    <span>باز کردن صفحه اصلی</span>
-                    <ExternalLink className="w-3 h-3" />
-                  </a>
+                  {(() => {
+                    const safeViewingUrl = safeHref(viewingArticle.url);
+                    return safeViewingUrl ? (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <a
+                          href={safeViewingUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-blue-400 hover:text-blue-300 inline-flex items-center gap-1"
+                        >
+                          <span>باز کردن صفحه اصلی</span>
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                      </>
+                    ) : null;
+                  })()}
                 </div>
               </div>
               <button

@@ -109,6 +109,8 @@ export const ChannelAnalyticsTab: React.FC<ChannelAnalyticsTabProps> = ({
   const [gold18kInput, setGold18kInput] = useState('');
   const [isBourseClosed, setIsBourseClosed] = useState(false);
   const [savingReality, setSavingReality] = useState(false);
+  const [autoFetchingReality, setAutoFetchingReality] = useState(false);
+  const [autoFetchNote, setAutoFetchNote] = useState<string | null>(null);
   const [recalculating, setRecalculating] = useState(false);
 
   // Chart hover state
@@ -184,10 +186,11 @@ export const ChannelAnalyticsTab: React.FC<ChannelAnalyticsTabProps> = ({
       selectedSnapshot.gold18kChangePct !== null ? String(selectedSnapshot.gold18kChangePct) : ''
     );
     const closedDefault =
-      selectedSnapshot.actualSource === 'manual_eod'
+      selectedSnapshot.actualSource === 'manual_eod' || selectedSnapshot.actualSource === 'api'
         ? selectedSnapshot.isBourseClosed
         : selectedSnapshot.isBourseClosed || detectTehranWeekend(selectedSnapshot.reportTimestamp);
     setIsBourseClosed(closedDefault);
+    setAutoFetchNote(null);
   }, [selectedSnapshot, selectedReportId]);
 
   const handleBatchSync = async () => {
@@ -266,6 +269,35 @@ export const ChannelAnalyticsTab: React.FC<ChannelAnalyticsTabProps> = ({
       onToast('خطا در ارتباط با سرور هنگام ثبت واقعیت بازار');
     } finally {
       setSavingReality(false);
+    }
+  };
+
+  const handleAutoFetchMarketReality = async () => {
+    if (autoFetchingReality) return;
+    setAutoFetchingReality(true);
+    setAutoFetchNote(null);
+    try {
+      const res = await authFetch('/api/analytics/auto-market-reality', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          reportId: selectedSnapshot?.reportId,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        onToast(data?.error || 'دریافت خودکار داده‌های بازار ناموفق بود.');
+        return;
+      }
+      if (data?.partialWarning) {
+        setAutoFetchNote(String(data.partialWarning));
+      }
+      onToast(data?.message || 'داده‌های واقعی بازار بروزرسانی شد.');
+      await fetchOverview();
+    } catch {
+      onToast('خطا در ارتباط با سرور هنگام دریافت خودکار داده‌های بازار');
+    } finally {
+      setAutoFetchingReality(false);
     }
   };
 
@@ -499,7 +531,7 @@ export const ChannelAnalyticsTab: React.FC<ChannelAnalyticsTabProps> = ({
       {/* Populated View */}
       {overview && !overview.isEmpty && (
         <>
-          {/* Manual EOD Market Reality Bar */}
+          {/* Manual + Auto EOD Market Reality Bar */}
           <section className="bg-[#111827] border border-slate-800 rounded-xl p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3">
               <div className="space-y-0.5">
@@ -507,26 +539,51 @@ export const ChannelAnalyticsTab: React.FC<ChannelAnalyticsTabProps> = ({
                   ثبت واقعیت پایان روز بازار (EOD Calibration)
                 </h3>
                 <p className="text-xs text-slate-400">
-                  درج تغییرات واقعی درصد بازار پس از هر بازه گزارش برای شکستن حلقه اجماع و اعمال وزن ۷۵٪ واقعیت
+                  دریافت خودکار شاخص بورس و نرخ طلا/ارز یا درج تکمیلی دستی برای شکستن حلقه اجماع و اعمال وزن ۷۵٪ واقعیت
                 </p>
               </div>
-              {selectedSnapshot && (
-                <div className="text-xs font-mono tabular-nums text-slate-400">
-                  وضعیت بازه انتخابی:{' '}
-                  <span
-                    className={
-                      selectedSnapshot.actualSource === 'manual_eod'
-                        ? 'text-emerald-400'
-                        : 'text-amber-300'
-                    }
-                  >
-                    {selectedSnapshot.actualSource === 'manual_eod'
-                      ? 'واقعیت ثبت‌شده'
-                      : 'در انتظار واقعیت (مبتنی بر اجماع)'}
+              <div className="flex flex-wrap items-center gap-3">
+                {selectedSnapshot && (
+                  <div className="text-xs font-mono tabular-nums text-slate-400">
+                    وضعیت بازه انتخابی:{' '}
+                    <span
+                      className={
+                        selectedSnapshot.actualSource === 'manual_eod'
+                          ? 'text-emerald-400'
+                          : selectedSnapshot.actualSource === 'api'
+                            ? 'text-blue-400'
+                            : 'text-amber-300'
+                      }
+                    >
+                      {selectedSnapshot.actualSource === 'manual_eod'
+                        ? 'واقعیت ثبت‌شده (دستی)'
+                        : selectedSnapshot.actualSource === 'api'
+                          ? 'واقعیت خودکار (API)'
+                          : 'در انتظار واقعیت (مبتنی بر اجماع)'}
+                    </span>
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  onClick={handleAutoFetchMarketReality}
+                  disabled={autoFetchingReality || !selectedSnapshot}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-blue-500/40 bg-[#0B111E] hover:bg-slate-800 disabled:opacity-50 text-xs font-medium text-blue-300 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Globe className={`w-3.5 h-3.5 ${autoFetchingReality ? 'animate-spin' : ''}`} />
+                  <span>
+                    {autoFetchingReality ? 'در حال دریافت...' : 'دریافت خودکار داده‌های بازار'}
                   </span>
-                </div>
-              )}
+                </button>
+              </div>
             </div>
+
+            {autoFetchNote && (
+              <div className="bg-[#0B111E] border border-amber-700/60 rounded-lg px-3.5 py-2.5 text-xs text-amber-200 flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                <span>{autoFetchNote}</span>
+              </div>
+            )}
 
             <form onSubmit={handleSaveMarketReality} className="space-y-4">
               <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
@@ -542,9 +599,13 @@ export const ChannelAnalyticsTab: React.FC<ChannelAnalyticsTabProps> = ({
                         {snap.periodLabel} ·{' '}
                         {snap.actualSource === 'manual_eod'
                           ? snap.isBourseClosed
-                            ? 'ثبت‌شده (بورس تعطیل)'
-                            : 'ثبت‌شده'
-                          : 'در انتظار واقعیت'}
+                            ? 'دستی (بورس تعطیل)'
+                            : 'ثبت‌شده (دستی)'
+                          : snap.actualSource === 'api'
+                            ? snap.isBourseClosed
+                              ? 'خودکار (بورس تعطیل)'
+                              : 'خودکار (API)'
+                            : 'در انتظار واقعیت'}
                       </option>
                     ))}
                   </select>

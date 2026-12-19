@@ -12,6 +12,7 @@ import {
   MessageSquare,
 } from 'lucide-react';
 import type { TelegramMessage, Sentiment } from '../types';
+import { safeHref } from '../utils/url';
 
 interface MessageFeedProps {
   messages: TelegramMessage[];
@@ -189,8 +190,9 @@ export const MessageFeed: React.FC<MessageFeedProps> = ({
             const channelHandle = msg.channelUsername || msg.channel || '';
             const cleanUser = channelHandle.replace(/^@/, '');
             const msgId = msg.externalMessageId || '';
-            const directPostUrl =
-              msg.postUrl || msg.url || (cleanUser && msgId ? `https://t.me/${cleanUser}/${msgId}` : '');
+            const directPostUrl = safeHref(
+              msg.postUrl || msg.url || (cleanUser && msgId ? `https://t.me/${cleanUser}/${msgId}` : '')
+            );
             const pubTime = msg.publishedAt || msg.timestamp;
 
             return (

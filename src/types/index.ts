@@ -6,6 +6,7 @@ export type WarRiskLevel = 'LOW' | 'MODERATE' | 'HIGH' | 'CRITICAL';
 export type ReportTimeRange = '24H' | '7D' | '30D';
 export type YouTubeTranscriptStatus = 'verified_transcript' | 'transcript_unavailable';
 export type YouTubeAnalysisSource = 'captions' | 'gemini_video_url' | 'manual';
+export type YouTubeMarketRelevance = 'relevant' | 'irrelevant' | 'pending';
 
 export interface MarketSentimentDetail {
   sentiment: 'STRONG_BULLISH' | 'BULLISH' | 'NEUTRAL' | 'BEARISH' | 'STRONG_BEARISH';
@@ -91,7 +92,7 @@ export type WebSourceExtractorType = 'rss' | 'wp_json' | 'html_auto';
 export type WebExtractionMethod = 'rss' | 'wp_json' | 'html' | 'manual_url';
 
 export interface ReportEvidenceSource {
-  sourceKind?: 'telegram' | 'web';
+  sourceKind?: 'telegram' | 'web' | 'youtube';
   messageDocId?: string;
   articleDocId?: string;
   externalMessageId?: string;
@@ -194,11 +195,14 @@ export interface YouTubeVideo {
   title: string;
   url: string;
   publishedAt: string;
+  publishedIso?: string;
   daysAgo: number;
   thumbnailUrl?: string;
   hasTranscript: boolean;
   transcriptStatus: YouTubeTranscriptStatus;
   transcriptText?: string;
+  marketRelevance?: YouTubeMarketRelevance;
+  relevanceReason?: string;
   analysisSource?: YouTubeAnalysisSource;
   analysis?: YouTubeVideoAnalysis;
   isAnalyzing?: boolean;
@@ -215,10 +219,57 @@ export interface HotTicker {
   sources?: ReportEvidenceSource[];
 }
 
+export type TickerRealityAlignment =
+  | 'ALIGNED_VOLUME_CONFIRMED'
+  | 'ALIGNED_WEAK_VOLUME'
+  | 'DIVERGENT'
+  | 'NEUTRAL_REALITY'
+  | 'UNAVAILABLE';
+
+export interface HotTickerMarketComparison {
+  ticker: string;
+  symbolName?: string;
+  lastPrice: number | null;
+  yesterdayPrice?: number | null;
+  changePct: number | null;
+  dayVolume: number | null;
+  avgVolume20d: number | null;
+  volumeRatio: number | null;
+  alignment: TickerRealityAlignment;
+  alignmentNote: string;
+  source?: 'tsetmc_live' | 'unavailable';
+}
+
+export interface MarketDivergenceWarning {
+  hasDivergence: boolean;
+  severity: 'NONE' | 'MODERATE' | 'HIGH';
+  headline: string;
+  details: string;
+}
+
+export interface ReportMarketComparison {
+  fetchedAt: string;
+  isBourseClosed: boolean;
+  tedpixValue: number | null;
+  tedpixChangePct: number | null;
+  equalWeightValue: number | null;
+  equalWeightChangePct: number | null;
+  goldEtfSymbol?: string | null;
+  goldEtfChangePct?: number | null;
+  usdFreePrice?: number | null;
+  usdFreeChangePct: number | null;
+  gold18kPrice?: number | null;
+  gold18kChangePct: number | null;
+  goldFxSource: 'tgju_live' | 'gold_etf_proxy' | 'unavailable';
+  bourseDivergence: MarketDivergenceWarning;
+  goldDivergence: MarketDivergenceWarning;
+  tickerComparisons: HotTickerMarketComparison[];
+}
+
 export interface DailyReport {
   id: string;
   date: string;
-  period: '12_HOURS' | 'DAILY';
+  period: '12_HOURS' | 'DAILY' | 'WEEKLY' | 'MONTHLY';
   timeRange: ReportTimeRange;
   title: string;
   totalMessagesAnalyzed: number;
@@ -265,6 +316,7 @@ export interface DailyReport {
     articleUrl: string;
   }>;
   channelStances?: ExtractedChannelStance[];
+  marketComparison?: ReportMarketComparison;
   generatedAt: string;
 }
 
@@ -458,13 +510,17 @@ export interface PaperTradeHistoryItem {
   netPnl: number;
   netPnlPct: number;
   exitReason: PaperExitReason;
+  executionNote?: string | null;
   openedAt: string;
   closedAt: string;
 }
 
 export interface PaperMarketTick {
   symbol: string;
+  symbolName?: string;
   lastPrice: number;
+  yesterdayPrice?: number;
+  changePct?: number;
   avgVolume20d: number;
   dayVolume: number;
   thresholdMin: number;
@@ -489,7 +545,7 @@ export interface PaperDashboardState {
   tehranClock: TehranClockStatus;
 }
 
-export type AutoScheduleType = 'daily' | 'weekly' | 'monthly';
+export type AutoScheduleType = 'news_sync' | 'daily' | 'weekly' | 'monthly';
 export type AutoScheduleTriggerSource =
   | 'server_cron'
   | 'cloud_scheduler'
@@ -499,6 +555,8 @@ export type AutoScheduleTriggerSource =
 export interface AutoScheduleConfig {
   id: number;
   userId: string;
+  newsSyncEnabled: boolean;
+  newsSyncIntervalHours: number;
   dailyEnabled: boolean;
   dailyHour: number;
   dailyMinute: number;
@@ -547,10 +605,51 @@ export interface AutoScheduleOverview {
     weekdayLabelFa: string;
   };
   nextRuns: {
+    newsSync: string;
     daily: string;
     weekly: string;
     monthly: string;
   };
 }
 
+export type ChatRolePreset = 'bourse_analyst' | 'gold_macro' | 'credibility_auditor';
+export type ChatModelChoice = 'gemini-4-hydrogen' | 'gemini-3.5-flash-lite';
+
+export interface ChatContextScope {
+  includeReports: boolean;
+  includeMessages: boolean;
+  includeYouTubeWeb: boolean;
+  includeAnalytics: boolean;
+  includePaper: boolean;
+}
+
+export interface ChatSessionItem {
+  id: number;
+  userId: string;
+  title: string;
+  rolePreset: ChatRolePreset;
+  modelName: ChatModelChoice;
+  contextScope: ChatContextScope;
+  createdAt: string;
+  updatedAt: string;
+  lastMessagePreview?: string;
+}
+
+export interface ChatMessageItem {
+  id: number;
+  sessionId: number;
+  role: 'user' | 'model';
+  content: string;
+  modelUsed: string | null;
+  contextSummary: string | null;
+  createdAt: string;
+}
+
+export interface AudioTranscriptionResult {
+  transcript: string;
+  modelUsed: string;
+  fileName: string;
+  mimeType: string;
+  charCount: number;
+}
 

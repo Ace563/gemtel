@@ -17,13 +17,13 @@ import type {
   WebArticleAnalysis,
   WebSource,
   YouTubeChannel,
+  YouTubeMarketRelevance,
   YouTubeVideo,
   YouTubeVideoAnalysis,
 } from '../src/types/index.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const ROOT_DIR = path.resolve(__dirname, '..');
 
 export interface FirebaseProjectConfig {
   projectId: string;
@@ -32,22 +32,41 @@ export interface FirebaseProjectConfig {
 }
 
 export function loadFirebaseProjectConfig(): FirebaseProjectConfig {
-  const cfgPath = path.join(ROOT_DIR, 'firebase-applet-config.json');
-  try {
-    if (fs.existsSync(cfgPath)) {
-      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
-      return {
-        projectId: parsed.projectId || 'named-chassis-3pqwl',
-        firestoreDatabaseId: parsed.firestoreDatabaseId || '(default)',
-        oAuthClientId: parsed.oAuthClientId,
-      };
-    }
-  } catch {
-    // Fallback below
+  const candidates = [
+    path.join(process.cwd(), 'firebase-applet-config.json'),
+    path.resolve(__dirname, '..', 'firebase-applet-config.json'),
+  ];
+
+  const cfgPath = candidates.find((p) => fs.existsSync(p));
+  if (!cfgPath) {
+    throw new Error(
+      `فایل پیکربندی Firebase یافت نشد. مسیرهای بررسی‌شده: ${candidates.join(', ')}`
+    );
   }
+
+  let parsed: any;
+  try {
+    parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
+  } catch (err: any) {
+    throw new Error(
+      `فایل پیکربندی Firebase نامعتبر است (${cfgPath}): ${err?.message || 'parse_error'}`
+    );
+  }
+
+  const projectId = typeof parsed?.projectId === 'string' ? parsed.projectId.trim() : '';
+  const firestoreDatabaseId =
+    typeof parsed?.firestoreDatabaseId === 'string' ? parsed.firestoreDatabaseId.trim() : '';
+
+  if (!projectId || !firestoreDatabaseId) {
+    throw new Error(
+      `پیکربندی Firebase ناقص است (${cfgPath}): projectId یا firestoreDatabaseId مقداردهی نشده است.`
+    );
+  }
+
   return {
-    projectId: 'named-chassis-3pqwl',
-    firestoreDatabaseId: '(default)',
+    projectId,
+    firestoreDatabaseId,
+    oAuthClientId: typeof parsed.oAuthClientId === 'string' ? parsed.oAuthClientId : undefined,
   };
 }
 
@@ -129,20 +148,32 @@ export async function verifyCloudSchedulerRequest(
   const rawAuth = headers['authorization'];
   const authHeader = Array.isArray(rawAuth) ? rawAuth[0] : rawAuth;
   if (authHeader && authHeader.startsWith('Bearer ')) {
+    const allowedSa = process.env.SCHEDULER_SERVICE_ACCOUNT_EMAIL?.trim();
+    const appUrl = process.env.APP_URL?.trim();
+    if (!allowedSa || !appUrl) {
+      return {
+        valid: false,
+        error:
+          'احراز هویت OIDC زمان‌بند پیکربندی نشده است (هر دو متغیر SCHEDULER_SERVICE_ACCOUNT_EMAIL و APP_URL الزامی هستند).',
+      };
+    }
+
     const token = authHeader.slice(7).trim();
-    // Only attempt OIDC verification if configured or token is Google-issued OIDC
     try {
-      const expectedAud = process.env.APP_URL ? `${process.env.APP_URL.replace(/\/+$/, '')}/api/jobs/scheduled-12h` : undefined;
+      const baseAppUrl = appUrl.replace(/\/+$/, '');
+      const allowedAudiences = [
+        `${baseAppUrl}/api/jobs/scheduled-12h`,
+        `${baseAppUrl}/api/jobs/auto/run`,
+      ];
       const ticket = await oidcClient.verifyIdToken({
         idToken: token,
-        audience: expectedAud,
+        audience: allowedAudiences,
       });
       const payload = ticket.getPayload();
-      if (!payload || !payload.email || !payload.email_verified) {
+      if (!payload || !payload.email || payload.email_verified !== true) {
         return { valid: false, error: 'توکن OIDC فاقد ایمیل تاییدشده سرویس‌اکانت است.' };
       }
-      const allowedSa = process.env.SCHEDULER_SERVICE_ACCOUNT_EMAIL?.trim();
-      if (allowedSa && payload.email.toLowerCase() !== allowedSa.toLowerCase()) {
+      if (payload.email.toLowerCase() !== allowedSa.toLowerCase()) {
         return { valid: false, error: 'سرویس‌اکانت توکن OIDC با SCHEDULER_SERVICE_ACCOUNT_EMAIL مطابقت ندارد.' };
       }
       return { valid: true, method: 'oidc', principal: payload.email };
@@ -253,12 +284,59 @@ function normalizeAdminData(data: Record<string, any>): Record<string, any> {
   return out;
 }
 
-// ---------------- LOW-LEVEL FIRESTORE CRUD (USER TOKEN REST OR ADMIN SDK) ----------------
+// ---------------- LOW-LEVEL FIRESTORE CRUD, CACHE, AGGREGATION & BATCHING ----------------
+
+const USER_READ_CACHE_TTL_MS = 35_000;
+const userReadCache = new Map<string, { expiresAt: number; value: unknown }>();
+const warnedMissingIndexCollections = new Set<string>();
+
+function getCachedUserValue<T>(uid: string, key: string): T | undefined {
+  const entry = userReadCache.get(`${uid}:${key}`);
+  if (!entry) return undefined;
+  if (entry.expiresAt <= Date.now()) {
+    userReadCache.delete(`${uid}:${key}`);
+    return undefined;
+  }
+  return entry.value as T;
+}
+
+function setCachedUserValue<T>(uid: string, key: string, value: T, ttlMs = USER_READ_CACHE_TTL_MS): T {
+  userReadCache.set(`${uid}:${key}`, {
+    expiresAt: Date.now() + ttlMs,
+    value,
+  });
+  return value;
+}
+
+export function invalidateUserCache(uid: string): void {
+  const prefix = `${uid}:`;
+  for (const k of userReadCache.keys()) {
+    if (k.startsWith(prefix)) {
+      userReadCache.delete(k);
+    }
+  }
+}
+
+function isMissingIndexError(errOrText: unknown): boolean {
+  const code = (errOrText as any)?.code;
+  const msg =
+    typeof errOrText === 'string'
+      ? errOrText
+      : String((errOrText as any)?.message || '');
+  return (
+    code === 9 ||
+    msg.includes('FAILED_PRECONDITION') ||
+    msg.toLowerCase().includes('requires an index')
+  );
+}
 
 async function firestoreGetDoc(relativePath: string, authCtx: FirestoreAuthContext): Promise<Record<string, any> | null> {
   if (authCtx.mode === 'admin_adc') {
     const snap = await getAdminDb().doc(relativePath).get();
-    return snap.exists ? normalizeAdminData(snap.data() || {}) : null;
+    if (!snap.exists) return null;
+    const out = normalizeAdminData(snap.data() || {});
+    if (snap.updateTime) out.__updateTime = snap.updateTime.toDate().toISOString();
+    return out;
   }
 
   const url = `${getFirestoreBaseUrl()}/documents/${relativePath}`;
@@ -275,46 +353,99 @@ async function firestoreGetDoc(relativePath: string, authCtx: FirestoreAuthConte
   return fromFirestoreDoc(doc);
 }
 
+interface FirestoreListOptions {
+  limit?: number;
+  orderByField?: string;
+  orderDirection?: 'ASCENDING' | 'DESCENDING';
+}
+
 async function firestoreListUserCollection(
   collectionName: string,
   authCtx: FirestoreAuthContext,
-  limit = 500
+  limitOrOptions: number | FirestoreListOptions = 500
 ): Promise<Record<string, any>[]> {
+  const opts: FirestoreListOptions =
+    typeof limitOrOptions === 'number' ? { limit: limitOrOptions } : limitOrOptions;
+  const limit = opts.limit ?? 500;
+  const orderByField = opts.orderByField;
+  const orderDirection = opts.orderDirection || 'DESCENDING';
+
   if (authCtx.mode === 'admin_adc') {
-    const snap = await getAdminDb()
+    const baseQuery = getAdminDb()
       .collection(`users/${authCtx.uid}/${collectionName}`)
-      .where('ownerId', '==', authCtx.uid)
-      .limit(limit)
-      .get();
+      .where('ownerId', '==', authCtx.uid);
+
+    if (orderByField) {
+      try {
+        const snap = await baseQuery
+          .orderBy(orderByField, orderDirection === 'ASCENDING' ? 'asc' : 'desc')
+          .limit(limit)
+          .get();
+        return snap.docs.map((d) => normalizeAdminData(d.data()));
+      } catch (err) {
+        if (!isMissingIndexError(err)) throw err;
+        if (!warnedMissingIndexCollections.has(collectionName)) {
+          warnedMissingIndexCollections.add(collectionName);
+          console.warn(
+            `[Firestore Index Fallback] Composite index missing for '${collectionName}' (ownerId + ${orderByField}). Falling back to unordered query. Deploy firestore.indexes.json to enable indexed reads.`
+          );
+        }
+      }
+    }
+
+    const snap = await baseQuery.limit(limit).get();
     return snap.docs.map((d) => normalizeAdminData(d.data()));
   }
 
-  const url = `${getFirestoreBaseUrl()}/documents/users/${encodeURIComponent(authCtx.uid)}:runQuery`;
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${authCtx.idToken}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      structuredQuery: {
-        from: [{ collectionId: collectionName }],
-        where: {
-          fieldFilter: {
-            field: { fieldPath: 'ownerId' },
-            op: 'EQUAL',
-            value: { stringValue: authCtx.uid },
-          },
+  const runRestQuery = async (withOrderBy: boolean) => {
+    const url = `${getFirestoreBaseUrl()}/documents/users/${encodeURIComponent(authCtx.uid)}:runQuery`;
+    const structuredQuery: any = {
+      from: [{ collectionId: collectionName }],
+      where: {
+        fieldFilter: {
+          field: { fieldPath: 'ownerId' },
+          op: 'EQUAL',
+          value: { stringValue: authCtx.uid },
         },
-        limit,
       },
-    }),
-    signal: AbortSignal.timeout(20000),
-  });
+      limit,
+    };
+    if (withOrderBy && orderByField) {
+      structuredQuery.orderBy = [
+        { field: { fieldPath: orderByField }, direction: orderDirection },
+      ];
+    }
 
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${authCtx.idToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ structuredQuery }),
+      signal: AbortSignal.timeout(20000),
+    });
+    return res;
+  };
+
+  let res = await runRestQuery(Boolean(orderByField));
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
-    throw new Error(`Firestore list ${collectionName} failed (${res.status}): ${errText.slice(0, 220)}`);
+    if (orderByField && isMissingIndexError(errText)) {
+      if (!warnedMissingIndexCollections.has(collectionName)) {
+        warnedMissingIndexCollections.add(collectionName);
+        console.warn(
+          `[Firestore Index Fallback] Composite index missing for '${collectionName}' (ownerId + ${orderByField}). Falling back to unordered query. Deploy firestore.indexes.json to enable indexed reads.`
+        );
+      }
+      res = await runRestQuery(false);
+      if (!res.ok) {
+        const retryText = await res.text().catch(() => '');
+        throw new Error(`Firestore list ${collectionName} failed (${res.status}): ${retryText.slice(0, 220)}`);
+      }
+    } else {
+      throw new Error(`Firestore list ${collectionName} failed (${res.status}): ${errText.slice(0, 220)}`);
+    }
   }
 
   const rows = (await res.json()) as Array<{ document?: any }>;
@@ -325,6 +456,62 @@ async function firestoreListUserCollection(
     }
   }
   return docs;
+}
+
+export async function firestoreCountUserCollection(
+  collectionName: string,
+  authCtx: FirestoreAuthContext
+): Promise<number> {
+  if (authCtx.mode === 'admin_adc') {
+    const snap = await getAdminDb()
+      .collection(`users/${authCtx.uid}/${collectionName}`)
+      .where('ownerId', '==', authCtx.uid)
+      .count()
+      .get();
+    return Number(snap.data().count || 0);
+  }
+
+  const url = `${getFirestoreBaseUrl()}/documents/users/${encodeURIComponent(authCtx.uid)}:runAggregationQuery`;
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${authCtx.idToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        structuredAggregationQuery: {
+          structuredQuery: {
+            from: [{ collectionId: collectionName }],
+            where: {
+              fieldFilter: {
+                field: { fieldPath: 'ownerId' },
+                op: 'EQUAL',
+                value: { stringValue: authCtx.uid },
+              },
+            },
+          },
+          aggregations: [{ alias: 'totalCount', count: {} }],
+        },
+      }),
+      signal: AbortSignal.timeout(12000),
+    });
+
+    if (res.ok) {
+      const rows = (await res.json()) as Array<{
+        result?: { aggregateFields?: { totalCount?: { integerValue?: string | number } } };
+      }>;
+      const rawVal = rows?.[0]?.result?.aggregateFields?.totalCount?.integerValue;
+      if (rawVal !== undefined) {
+        return Number(rawVal) || 0;
+      }
+    }
+  } catch {
+    // Fall back to list count below if aggregation fails
+  }
+
+  const docs = await firestoreListUserCollection(collectionName, authCtx, 800);
+  return docs.length;
 }
 
 async function firestoreCommitWrite(
@@ -349,6 +536,18 @@ async function firestoreCommitWrite(
       await ref.create(payload);
     } else if (options.preconditionUpdateTime) {
       await getAdminDb().runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        if (!snap.exists) {
+          const err: any = new Error(`FAILED_PRECONDITION: Document ${relativePath} does not exist`);
+          err.httpStatus = 412;
+          throw err;
+        }
+        const actualUpdateIso = snap.updateTime ? snap.updateTime.toDate().toISOString() : '';
+        if (actualUpdateIso !== options.preconditionUpdateTime) {
+          const err: any = new Error('FAILED_PRECONDITION: Document updateTime mismatch');
+          err.httpStatus = 412;
+          throw err;
+        }
         tx.update(ref, payload);
       });
     } else {
@@ -405,6 +604,105 @@ async function firestoreCommitWrite(
     err.httpStatus = res.status;
     throw err;
   }
+}
+
+async function firestoreBatchCreateDocs(
+  items: Array<{ relativePath: string; data: Record<string, unknown>; includeUpdatedAt?: boolean }>,
+  authCtx: FirestoreAuthContext
+): Promise<{ createdCount: number; duplicateCount: number }> {
+  if (items.length === 0) return { createdCount: 0, duplicateCount: 0 };
+
+  let createdCount = 0;
+  let duplicateCount = 0;
+  const CHUNK_SIZE = 50;
+
+  for (let i = 0; i < items.length; i += CHUNK_SIZE) {
+    const chunk = items.slice(i, i + CHUNK_SIZE);
+
+    if (authCtx.mode === 'admin_adc') {
+      const batch = getAdminDb().batch();
+      for (const item of chunk) {
+        const ref = getAdminDb().doc(item.relativePath);
+        const payload: Record<string, any> = {
+          ...item.data,
+          createdAt: FieldValue.serverTimestamp(),
+        };
+        if (item.includeUpdatedAt) payload.updatedAt = FieldValue.serverTimestamp();
+        batch.create(ref, payload);
+      }
+      try {
+        await batch.commit();
+        createdCount += chunk.length;
+        continue;
+      } catch {
+        // Fall back to individual creates to isolate already-existing docs cleanly
+      }
+    } else {
+      const writes = chunk.map((item) => {
+        const transforms: Array<{ fieldPath: string; setToServerValue: 'REQUEST_TIME' }> = [
+          { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+        ];
+        if (item.includeUpdatedAt) {
+          transforms.push({ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' });
+        }
+        return {
+          update: {
+            name: getDocFullName(item.relativePath),
+            fields: toFirestoreFields(item.data),
+          },
+          currentDocument: { exists: false },
+          updateTransforms: transforms,
+        };
+      });
+
+      const url = `${getFirestoreBaseUrl()}/documents:commit`;
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${authCtx.idToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ writes }),
+        signal: AbortSignal.timeout(20000),
+      });
+
+      if (res.ok) {
+        createdCount += chunk.length;
+        continue;
+      }
+      if (res.status !== 409) {
+        const errText = await res.text().catch(() => '');
+        if (!errText.includes('ALREADY_EXISTS')) {
+          throw new Error(`Firestore batch create failed (${res.status}): ${errText.slice(0, 260)}`);
+        }
+      }
+    }
+
+    // Fallback for chunks containing partial duplicates (409 ALREADY_EXISTS)
+    for (const item of chunk) {
+      try {
+        await firestoreCommitWrite(
+          item.relativePath,
+          item.data,
+          {
+            mode: 'create',
+            includeCreatedAtTransform: true,
+            includeUpdatedAtTransform: Boolean(item.includeUpdatedAt),
+          },
+          authCtx
+        );
+        createdCount++;
+      } catch (err: any) {
+        if (err?.httpStatus === 409 || String(err?.message || '').includes('ALREADY_EXISTS')) {
+          duplicateCount++;
+        } else {
+          throw err;
+        }
+      }
+    }
+  }
+
+  return { createdCount, duplicateCount };
 }
 
 async function firestoreDeleteDoc(relativePath: string, authCtx: FirestoreAuthContext): Promise<void> {
@@ -489,12 +787,40 @@ export async function ensureUserProfileDoc(authCtx: FirestoreAuthContext): Promi
   }
 }
 
+export async function getUserDefaultWebSourceDismissed(authCtx: FirestoreAuthContext): Promise<boolean> {
+  const cached = getCachedUserValue<boolean>(authCtx.uid, 'dismissedDefaultWebSource');
+  if (cached !== undefined) return cached;
+  await ensureUserProfileDoc(authCtx);
+  const doc = await firestoreGetDoc(`users/${authCtx.uid}`, authCtx);
+  return setCachedUserValue(authCtx.uid, 'dismissedDefaultWebSource', Boolean(doc?.dismissedDefaultWebSource));
+}
+
+export async function setUserDefaultWebSourceDismissed(
+  dismissed: boolean,
+  authCtx: FirestoreAuthContext
+): Promise<void> {
+  await ensureUserProfileDoc(authCtx);
+  await firestoreCommitWrite(
+    `users/${authCtx.uid}`,
+    { dismissedDefaultWebSource: Boolean(dismissed) },
+    {
+      mode: 'update',
+      updateFieldPaths: ['dismissedDefaultWebSource'],
+      includeUpdatedAtTransform: true,
+    },
+    authCtx
+  );
+  invalidateUserCache(authCtx.uid);
+}
+
 // ---------------- CHANNELS REPOSITORY ----------------
 
 export async function listChannelsFromFirestore(authCtx: FirestoreAuthContext): Promise<TrackedChannel[]> {
+  const cached = getCachedUserValue<TrackedChannel[]>(authCtx.uid, 'channels');
+  if (cached) return cached;
   await ensureUserProfileDoc(authCtx);
   const docs = await firestoreListUserCollection('channels', authCtx, 200);
-  return docs.map((d) => ({
+  const channels = docs.map((d) => ({
     id: String(d.id),
     username: String(d.username),
     title: String(d.title || d.username),
@@ -507,6 +833,7 @@ export async function listChannelsFromFirestore(authCtx: FirestoreAuthContext): 
     lastFetchedAt: d.lastFetchedAt ? String(d.lastFetchedAt) : undefined,
     lastSync: d.lastFetchedAt ? String(d.lastFetchedAt) : undefined,
   }));
+  return setCachedUserValue(authCtx.uid, 'channels', channels);
 }
 
 export async function upsertChannelInFirestore(
@@ -566,6 +893,7 @@ export async function upsertChannelInFirestore(
       authCtx
     );
   }
+  invalidateUserCache(authCtx.uid);
 }
 
 export async function toggleChannelEnabledInFirestore(
@@ -585,11 +913,13 @@ export async function toggleChannelEnabledInFirestore(
     },
     authCtx
   );
+  invalidateUserCache(authCtx.uid);
 }
 
 export async function deleteChannelInFirestore(channelId: string, authCtx: FirestoreAuthContext): Promise<void> {
   const cleanId = sanitizeFirestoreId(channelId);
   await firestoreDeleteDoc(`users/${authCtx.uid}/channels/${cleanId}`, authCtx);
+  invalidateUserCache(authCtx.uid);
 }
 
 // ---------------- MESSAGES REPOSITORY ----------------
@@ -644,29 +974,35 @@ function mapDocToTelegramMessage(d: Record<string, any>): TelegramMessage {
 }
 
 export async function listMessagesFromFirestore(authCtx: FirestoreAuthContext): Promise<TelegramMessage[]> {
+  const cached = getCachedUserValue<TelegramMessage[]>(authCtx.uid, 'messages');
+  if (cached) return cached;
   await ensureUserProfileDoc(authCtx);
-  const docs = await firestoreListUserCollection('messages', authCtx, 800);
+  const docs = await firestoreListUserCollection('messages', authCtx, {
+    limit: 800,
+    orderByField: 'publishedAt',
+    orderDirection: 'DESCENDING',
+  });
   const messages = docs.map(mapDocToTelegramMessage);
   messages.sort((a, b) => new Date(b.publishedAt).getTime() - new Date(a.publishedAt).getTime());
-  return messages;
+  return setCachedUserValue(authCtx.uid, 'messages', messages);
 }
 
-export async function createMessageInFirestore(
-  msg: TelegramMessage,
-  authCtx: FirestoreAuthContext
-): Promise<boolean> {
+function buildMessageCreatePayload(msg: TelegramMessage, uid: string): {
+  relPath: string;
+  payload: Record<string, unknown>;
+} {
   const cleanId = sanitizeFirestoreId(msg.id);
-  const relPath = `users/${authCtx.uid}/messages/${cleanId}`;
+  const relPath = `users/${uid}/messages/${cleanId}`;
   const cleanSourceId = sanitizeFirestoreId(msg.sourceId || msg.channelUsername.replace(/^@/, '').toLowerCase());
 
   const payload: Record<string, unknown> = {
     id: cleanId,
-    ownerId: authCtx.uid,
+    ownerId: uid,
     sourceId: cleanSourceId,
     channelUsername: (msg.channelUsername.startsWith('@') ? msg.channelUsername : `@${msg.channelUsername}`).slice(0, 68),
     channelTitle: (msg.channelTitle || msg.channelUsername).slice(0, 200),
     externalMessageId: sanitizeFirestoreId(String(msg.externalMessageId || '1')).slice(0, 64),
-    text: (msg.text || '').slice(0, 5000),
+    text: (msg.text || '').slice(0, 25000),
     publishedAt: String(msg.publishedAt).slice(0, 64),
     fetchedAt: String(msg.fetchedAt).slice(0, 64),
     postUrl: String(msg.postUrl).slice(0, 256),
@@ -709,6 +1045,15 @@ export async function createMessageInFirestore(
     }).slice(0, 4000);
   }
 
+  return { relPath, payload };
+}
+
+export async function createMessageInFirestore(
+  msg: TelegramMessage,
+  authCtx: FirestoreAuthContext
+): Promise<boolean> {
+  const { relPath, payload } = buildMessageCreatePayload(msg, authCtx.uid);
+
   try {
     await firestoreCommitWrite(
       relPath,
@@ -720,6 +1065,7 @@ export async function createMessageInFirestore(
       },
       authCtx
     );
+    invalidateUserCache(authCtx.uid);
     return true;
   } catch (err: any) {
     if (err?.httpStatus === 409 || String(err?.message || '').includes('ALREADY_EXISTS')) {
@@ -727,6 +1073,20 @@ export async function createMessageInFirestore(
     }
     throw err;
   }
+}
+
+export async function createMessagesBatchInFirestore(
+  messages: TelegramMessage[],
+  authCtx: FirestoreAuthContext
+): Promise<{ newCount: number; duplicateCount: number }> {
+  if (messages.length === 0) return { newCount: 0, duplicateCount: 0 };
+  const items = messages.map((msg) => {
+    const { relPath, payload } = buildMessageCreatePayload(msg, authCtx.uid);
+    return { relativePath: relPath, data: payload, includeUpdatedAt: true };
+  });
+  const res = await firestoreBatchCreateDocs(items, authCtx);
+  if (res.createdCount > 0) invalidateUserCache(authCtx.uid);
+  return { newCount: res.createdCount, duplicateCount: res.duplicateCount };
 }
 
 export async function updateMessageAnalysisInFirestore(
@@ -781,20 +1141,119 @@ export async function updateMessageAnalysisInFirestore(
     },
     authCtx
   );
+  invalidateUserCache(authCtx.uid);
 }
 
 export async function deleteMessageInFirestore(messageId: string, authCtx: FirestoreAuthContext): Promise<void> {
   const cleanId = sanitizeFirestoreId(messageId);
   await firestoreDeleteDoc(`users/${authCtx.uid}/messages/${cleanId}`, authCtx);
+  invalidateUserCache(authCtx.uid);
 }
 
 // ---------------- REPORTS & SIGNALS REPOSITORY ----------------
 
+function mapDocToDailyReport(
+  d: Record<string, any>,
+  signalsByReport?: Map<string, SignalInsightWithEvidence[]>
+): DailyReport {
+  let extra: any = {};
+  if (typeof d.payloadJson === 'string' && d.payloadJson) {
+    try {
+      extra = JSON.parse(d.payloadJson);
+    } catch {}
+  }
+
+  const repSignals =
+    Array.isArray(extra.signalsAndInsights) && extra.signalsAndInsights.length > 0
+      ? extra.signalsAndInsights
+      : signalsByReport?.get(String(d.id)) || [];
+
+  return {
+    id: String(d.id),
+    date: String(d.date),
+    period: extra.period || 'DAILY',
+    timeRange: (d.timeRange || '24H') as any,
+    title: String(d.title),
+    totalMessagesAnalyzed: Number(d.totalMessagesAnalyzed || 0),
+    totalVideosAnalyzed: Number(d.totalVideosAnalyzed || 0),
+    totalWebArticlesAnalyzed: Number(d.totalWebArticlesAnalyzed || 0),
+    inputSignature: String(d.inputSignature || ''),
+    cached: Boolean(extra.cached),
+    stagedSummarizationUsed: Boolean(extra.stagedSummarizationUsed),
+    bourseMarketStatus: extra.bourseMarketStatus || {
+      isOpen: true,
+      isWeekendHoliday: false,
+      dayOfWeek: '',
+      statusLabel: 'وضعیت بازار',
+      tradingContext: '',
+    },
+    leadingIndustry: extra.leadingIndustry || {
+      name: String(d.leadingIndustryName || 'عمومی'),
+      reason: String(d.leadingIndustryReason || ''),
+      sentiment: 'NEUTRAL',
+      inflowStatus: '',
+      keyTickers: [],
+      saturdayOutlook: '',
+    },
+    bourseSentiment: {
+      sentiment: (d.bourseSentiment || 'NEUTRAL') as any,
+      score: Number(d.bourseScore ?? 0),
+    },
+    goldSentiment: {
+      sentiment: (d.goldSentiment || 'NEUTRAL') as any,
+      score: Number(d.goldScore ?? 0),
+    },
+    warRiskIndex: extra.warRiskIndex || {
+      level: (d.warRiskLevel || 'MODERATE') as any,
+      score: Number(d.warRiskScore ?? 40),
+      statusText: String(d.warRiskStatusText || ''),
+      impactOnBourse: '',
+      impactOnGold: '',
+    },
+    executiveSummary: String(d.executiveSummary || ''),
+    marketBreakdown: {
+      bourseSummary: String(d.bourseSummary || ''),
+      goldCurrencySummary: String(d.goldCurrencySummary || ''),
+      politicalEconomySummary: String(d.politicalEconomySummary || ''),
+    },
+    signalsAndInsights: repSignals,
+    hotTickers: Array.isArray(extra.hotTickers) ? extra.hotTickers : [],
+    signalsSummary: extra.signalsSummary || {
+      bourseBullishCount: 0,
+      bourseBearishCount: 0,
+      goldBullishCount: 0,
+      goldBearishCount: 0,
+    },
+    geopoliticalRisks: Array.isArray(extra.geopoliticalRisks) ? extra.geopoliticalRisks : [],
+    topOpportunities: Array.isArray(extra.topOpportunities) ? extra.topOpportunities : [],
+    tomorrowWatchlist: Array.isArray(extra.tomorrowWatchlist) ? extra.tomorrowWatchlist : [],
+    actionableStrategy: String(d.actionableStrategy || ''),
+    youtubeSourcesAnalyzed: Array.isArray(extra.youtubeSourcesAnalyzed) ? extra.youtubeSourcesAnalyzed : [],
+    webSourcesAnalyzed: Array.isArray(extra.webSourcesAnalyzed) ? extra.webSourcesAnalyzed : [],
+    channelStances: Array.isArray(extra.channelStances) ? extra.channelStances : undefined,
+    marketComparison:
+      extra.marketComparison && typeof extra.marketComparison === 'object'
+        ? extra.marketComparison
+        : undefined,
+    generatedAt: String(d.generatedAt || new Date().toISOString()),
+  };
+}
+
 export async function listReportsFromFirestore(authCtx: FirestoreAuthContext): Promise<DailyReport[]> {
+  const cached = getCachedUserValue<DailyReport[]>(authCtx.uid, 'reports');
+  if (cached) return cached;
   await ensureUserProfileDoc(authCtx);
   const [reportDocs, signalDocs] = await Promise.all([
-    firestoreListUserCollection('reports', authCtx, 40),
-    firestoreListUserCollection('signals', authCtx, 300),
+    firestoreListUserCollection('reports', authCtx, {
+      limit: 40,
+      orderByField: 'generatedAt',
+      orderDirection: 'DESCENDING',
+    }),
+    firestoreListUserCollection('signals', authCtx, {
+      limit: 300,
+      orderByField: 'createdAt',
+      orderDirection: 'DESCENDING',
+    }),
   ]);
 
   const signalsByReport = new Map<string, SignalInsightWithEvidence[]>();
@@ -823,88 +1282,175 @@ export async function listReportsFromFirestore(authCtx: FirestoreAuthContext): P
     signalsByReport.set(rId, list);
   }
 
-  const reports: DailyReport[] = reportDocs.map((d) => {
-    let extra: any = {};
-    if (typeof d.payloadJson === 'string' && d.payloadJson) {
-      try {
-        extra = JSON.parse(d.payloadJson);
-      } catch {}
-    }
+  const reports = reportDocs.map((d) => mapDocToDailyReport(d, signalsByReport));
+  reports.sort((a, b) => new Date(b.generatedAt).getTime() - new Date(a.generatedAt).getTime());
+  return setCachedUserValue(authCtx.uid, 'reports', reports);
+}
 
-    const repSignals =
-      Array.isArray(extra.signalsAndInsights) && extra.signalsAndInsights.length > 0
-        ? extra.signalsAndInsights
-        : signalsByReport.get(String(d.id)) || [];
+export async function getUserStatsSummaryFromFirestore(authCtx: FirestoreAuthContext): Promise<{
+  totalChannels: number;
+  totalMessages: number;
+  totalReports: number;
+  latestReport: DailyReport | null;
+}> {
+  const cachedStats = getCachedUserValue<{
+    totalChannels: number;
+    totalMessages: number;
+    totalReports: number;
+    latestReport: DailyReport | null;
+  }>(authCtx.uid, 'statsSummary');
+  if (cachedStats) return cachedStats;
 
-    return {
-      id: String(d.id),
-      date: String(d.date),
-      period: extra.period || '12_HOURS',
-      timeRange: (d.timeRange || '24H') as any,
-      title: String(d.title),
-      totalMessagesAnalyzed: Number(d.totalMessagesAnalyzed || 0),
-      totalVideosAnalyzed: Number(d.totalVideosAnalyzed || 0),
-      totalWebArticlesAnalyzed: Number(d.totalWebArticlesAnalyzed || 0),
-      inputSignature: String(d.inputSignature || ''),
-      cached: Boolean(extra.cached),
-      stagedSummarizationUsed: Boolean(extra.stagedSummarizationUsed),
-      bourseMarketStatus: extra.bourseMarketStatus || {
-        isOpen: true,
-        isWeekendHoliday: false,
-        dayOfWeek: '',
-        statusLabel: 'وضعیت بازار',
-        tradingContext: '',
-      },
-      leadingIndustry: extra.leadingIndustry || {
-        name: String(d.leadingIndustryName || 'عمومی'),
-        reason: String(d.leadingIndustryReason || ''),
-        sentiment: 'NEUTRAL',
-        inflowStatus: '',
-        keyTickers: [],
-        saturdayOutlook: '',
-      },
-      bourseSentiment: {
-        sentiment: (d.bourseSentiment || 'NEUTRAL') as any,
-        score: Number(d.bourseScore ?? 0),
-      },
-      goldSentiment: {
-        sentiment: (d.goldSentiment || 'NEUTRAL') as any,
-        score: Number(d.goldScore ?? 0),
-      },
-      warRiskIndex: extra.warRiskIndex || {
-        level: (d.warRiskLevel || 'MODERATE') as any,
-        score: Number(d.warRiskScore ?? 40),
-        statusText: String(d.warRiskStatusText || ''),
-        impactOnBourse: '',
-        impactOnGold: '',
-      },
-      executiveSummary: String(d.executiveSummary || ''),
-      marketBreakdown: {
-        bourseSummary: String(d.bourseSummary || ''),
-        goldCurrencySummary: String(d.goldCurrencySummary || ''),
-        politicalEconomySummary: String(d.politicalEconomySummary || ''),
-      },
-      signalsAndInsights: repSignals,
-      hotTickers: Array.isArray(extra.hotTickers) ? extra.hotTickers : [],
-      signalsSummary: extra.signalsSummary || {
-        bourseBullishCount: 0,
-        bourseBearishCount: 0,
-        goldBullishCount: 0,
-        goldBearishCount: 0,
-      },
-      geopoliticalRisks: Array.isArray(extra.geopoliticalRisks) ? extra.geopoliticalRisks : [],
-      topOpportunities: Array.isArray(extra.topOpportunities) ? extra.topOpportunities : [],
-      tomorrowWatchlist: Array.isArray(extra.tomorrowWatchlist) ? extra.tomorrowWatchlist : [],
-      actionableStrategy: String(d.actionableStrategy || ''),
-      youtubeSourcesAnalyzed: Array.isArray(extra.youtubeSourcesAnalyzed) ? extra.youtubeSourcesAnalyzed : [],
-      webSourcesAnalyzed: Array.isArray(extra.webSourcesAnalyzed) ? extra.webSourcesAnalyzed : [],
-      channelStances: Array.isArray(extra.channelStances) ? extra.channelStances : undefined,
-      generatedAt: String(d.generatedAt || new Date().toISOString()),
-    };
+  await ensureUserProfileDoc(authCtx);
+
+  const cachedReports = getCachedUserValue<DailyReport[]>(authCtx.uid, 'reports');
+  const [totalChannels, totalMessages, totalReports, latestReportDocs] = await Promise.all([
+    firestoreCountUserCollection('channels', authCtx),
+    firestoreCountUserCollection('messages', authCtx),
+    firestoreCountUserCollection('reports', authCtx),
+    cachedReports
+      ? Promise.resolve([])
+      : firestoreListUserCollection('reports', authCtx, {
+          limit: 5,
+          orderByField: 'generatedAt',
+          orderDirection: 'DESCENDING',
+        }),
+  ]);
+
+  let latestReport: DailyReport | null = null;
+  if (cachedReports) {
+    latestReport = cachedReports[0] || null;
+  } else if (latestReportDocs.length > 0) {
+    const mapped = latestReportDocs.map((d) => mapDocToDailyReport(d));
+    mapped.sort((a, b) => new Date(b.generatedAt).getTime() - new Date(a.generatedAt).getTime());
+    latestReport = mapped[0] || null;
+  }
+
+  return setCachedUserValue(authCtx.uid, 'statsSummary', {
+    totalChannels,
+    totalMessages,
+    totalReports,
+    latestReport,
+  });
+}
+
+function serializeReportPayloadJson(report: DailyReport, safeWarRiskLevel: string): string {
+  const safeWarRisk = {
+    level: safeWarRiskLevel,
+    score: Number(report.warRiskIndex?.score ?? 40),
+    statusText: String(report.warRiskIndex?.statusText || ''),
+    impactOnBourse: String(report.warRiskIndex?.impactOnBourse || ''),
+    impactOnGold: String(report.warRiskIndex?.impactOnGold || ''),
+  };
+
+  const fullPayload = {
+    period: report.period,
+    stagedSummarizationUsed: Boolean(report.stagedSummarizationUsed),
+    bourseMarketStatus: report.bourseMarketStatus,
+    leadingIndustry: report.leadingIndustry,
+    warRiskIndex: safeWarRisk,
+    signalsAndInsights: Array.isArray(report.signalsAndInsights) ? report.signalsAndInsights : [],
+    hotTickers: Array.isArray(report.hotTickers) ? report.hotTickers : [],
+    signalsSummary: report.signalsSummary,
+    geopoliticalRisks: Array.isArray(report.geopoliticalRisks) ? report.geopoliticalRisks : [],
+    topOpportunities: Array.isArray(report.topOpportunities) ? report.topOpportunities : [],
+    tomorrowWatchlist: Array.isArray(report.tomorrowWatchlist) ? report.tomorrowWatchlist : [],
+    youtubeSourcesAnalyzed: Array.isArray(report.youtubeSourcesAnalyzed)
+      ? report.youtubeSourcesAnalyzed
+      : [],
+    webSourcesAnalyzed: Array.isArray(report.webSourcesAnalyzed) ? report.webSourcesAnalyzed : [],
+    channelStances: Array.isArray(report.channelStances) ? report.channelStances : undefined,
+    marketComparison: report.marketComparison || undefined,
+  };
+
+  let serialized = JSON.stringify(fullPayload);
+  if (serialized.length <= 59000) {
+    return serialized;
+  }
+
+  const trimmedSignals = fullPayload.signalsAndInsights.slice(0, 12).map((sig) => ({
+    ...sig,
+    evidence: Array.isArray(sig.evidence)
+      ? sig.evidence.slice(0, 3).map((ev) => ({ ...ev, excerpt: '' }))
+      : [],
+  }));
+  const trimmedHotTickers = fullPayload.hotTickers.slice(0, 12).map((ht) => ({
+    ...ht,
+    sources: Array.isArray(ht.sources)
+      ? ht.sources.slice(0, 2).map((s) => ({ ...s, excerpt: '' }))
+      : [],
+  }));
+
+  serialized = JSON.stringify({
+    ...fullPayload,
+    signalsAndInsights: trimmedSignals,
+    hotTickers: trimmedHotTickers,
+    youtubeSourcesAnalyzed: fullPayload.youtubeSourcesAnalyzed.slice(0, 10),
+    webSourcesAnalyzed: fullPayload.webSourcesAnalyzed.slice(0, 10),
+    marketComparison: fullPayload.marketComparison
+      ? {
+          ...fullPayload.marketComparison,
+          tickerComparisons: Array.isArray(fullPayload.marketComparison.tickerComparisons)
+            ? fullPayload.marketComparison.tickerComparisons.slice(0, 12)
+            : [],
+        }
+      : undefined,
   });
 
-  reports.sort((a, b) => new Date(b.generatedAt).getTime() - new Date(a.generatedAt).getTime());
-  return reports;
+  if (serialized.length <= 59500) {
+    return serialized;
+  }
+
+  return JSON.stringify({
+    period: fullPayload.period,
+    stagedSummarizationUsed: fullPayload.stagedSummarizationUsed,
+    bourseMarketStatus: fullPayload.bourseMarketStatus,
+    leadingIndustry: fullPayload.leadingIndustry,
+    warRiskIndex: fullPayload.warRiskIndex,
+    signalsAndInsights: trimmedSignals.slice(0, 6),
+    hotTickers: trimmedHotTickers.slice(0, 8),
+    signalsSummary: fullPayload.signalsSummary,
+    geopoliticalRisks: fullPayload.geopoliticalRisks.slice(0, 5),
+    topOpportunities: fullPayload.topOpportunities.slice(0, 5),
+    tomorrowWatchlist: fullPayload.tomorrowWatchlist.slice(0, 5),
+    channelStances: fullPayload.channelStances,
+    marketComparison: fullPayload.marketComparison
+      ? {
+          ...fullPayload.marketComparison,
+          tickerComparisons: Array.isArray(fullPayload.marketComparison.tickerComparisons)
+            ? fullPayload.marketComparison.tickerComparisons.slice(0, 8)
+            : [],
+        }
+      : undefined,
+  });
+}
+
+export async function updateReportMarketComparisonInFirestore(
+  report: DailyReport,
+  authCtx: FirestoreAuthContext
+): Promise<void> {
+  await ensureUserProfileDoc(authCtx);
+  const cleanReportId = sanitizeFirestoreId(report.id);
+  const relPath = `users/${authCtx.uid}/reports/${cleanReportId}`;
+  const validWarRiskLevels = ['LOW', 'MODERATE', 'HIGH', 'CRITICAL'];
+  const safeWarRiskLevel = validWarRiskLevels.includes(report.warRiskIndex?.level)
+    ? report.warRiskIndex.level
+    : 'MODERATE';
+
+  const payloadJson = serializeReportPayloadJson(report, safeWarRiskLevel);
+
+  await firestoreCommitWrite(
+    relPath,
+    {
+      payloadJson,
+    },
+    {
+      mode: 'update',
+      updateFieldPaths: ['payloadJson'],
+    },
+    authCtx
+  );
+  invalidateUserCache(authCtx.uid);
 }
 
 export async function saveReportAndSignalsToFirestore(
@@ -930,43 +1476,7 @@ export async function saveReportAndSignalsToFirestore(
     ? report.warRiskIndex.level
     : 'MODERATE';
 
-  const fullPayloadObj = {
-    period: report.period,
-    stagedSummarizationUsed: report.stagedSummarizationUsed,
-    bourseMarketStatus: report.bourseMarketStatus,
-    leadingIndustry: report.leadingIndustry,
-    warRiskIndex: { ...report.warRiskIndex, level: safeWarRiskLevel },
-    signalsAndInsights: report.signalsAndInsights,
-    hotTickers: report.hotTickers,
-    signalsSummary: report.signalsSummary,
-    geopoliticalRisks: report.geopoliticalRisks,
-    topOpportunities: report.topOpportunities,
-    tomorrowWatchlist: report.tomorrowWatchlist,
-    youtubeSourcesAnalyzed: report.youtubeSourcesAnalyzed,
-    webSourcesAnalyzed: report.webSourcesAnalyzed,
-    channelStances: report.channelStances,
-  };
-  let payloadJson = JSON.stringify(fullPayloadObj);
-  if (payloadJson.length > 59500) {
-    payloadJson = JSON.stringify({
-      ...fullPayloadObj,
-      signalsAndInsights: report.signalsAndInsights.slice(0, 12),
-      hotTickers: report.hotTickers.slice(0, 12),
-    });
-  }
-  if (payloadJson.length > 59500) {
-    payloadJson = JSON.stringify({
-      period: report.period,
-      stagedSummarizationUsed: report.stagedSummarizationUsed,
-      bourseMarketStatus: report.bourseMarketStatus,
-      leadingIndustry: report.leadingIndustry,
-      warRiskIndex: { ...report.warRiskIndex, level: safeWarRiskLevel },
-      signalsSummary: report.signalsSummary,
-      geopoliticalRisks: report.geopoliticalRisks.slice(0, 6),
-      topOpportunities: report.topOpportunities.slice(0, 6),
-      tomorrowWatchlist: report.tomorrowWatchlist.slice(0, 6),
-    });
-  }
+  const payloadJson = serializeReportPayloadJson(report, safeWarRiskLevel);
 
   await firestoreCommitWrite(
     relPath,
@@ -1004,55 +1514,57 @@ export async function saveReportAndSignalsToFirestore(
     authCtx
   );
 
-  // Persist every verified MarketSignal strictly linked to its real TelegramMessage document in parallel
-  const signalWrites = report.signalsAndInsights.map(async (sig, idx) => {
+  // Batch persist every verified MarketSignal strictly linked to its real TelegramMessage document
+  const signalItems: Array<{ relativePath: string; data: Record<string, unknown> }> = [];
+  for (let idx = 0; idx < report.signalsAndInsights.length; idx++) {
+    const sig = report.signalsAndInsights[idx];
     const primary = sig.evidence[0];
-    if (!primary || primary.sourceKind === 'web' || !primary.messageDocId || !primary.externalMessageId) return;
+    if (!primary || primary.sourceKind === 'web' || !primary.messageDocId || !primary.externalMessageId) continue;
 
     const sigId = sanitizeFirestoreId(`sig_${cleanReportId}_${idx}`);
-    const sigPath = `users/${authCtx.uid}/signals/${sigId}`;
+    signalItems.push({
+      relativePath: `users/${authCtx.uid}/signals/${sigId}`,
+      data: {
+        id: sigId,
+        ownerId: authCtx.uid,
+        reportId: cleanReportId,
+        timeRange: report.timeRange,
+        insight: sig.insight.slice(0, 2000),
+        category: validSignalCategories.includes(sig.category) ? sig.category : 'BOURSE',
+        signalType: validSignalTypes.includes(sig.signalType) ? sig.signalType : 'WATCH',
+        independentSourcesCount: Math.max(1, Math.min(100, Math.floor(sig.independentSourcesCount || 1))),
+        primaryMessageDocId: sanitizeFirestoreId(primary.messageDocId),
+        primaryChannelUsername: (primary.channelUsername.startsWith('@')
+          ? primary.channelUsername
+          : `@${primary.channelUsername}`
+        ).slice(0, 68),
+        primaryChannelTitle: (primary.channelTitle || primary.channelUsername).slice(0, 200),
+        primaryExternalMessageId: sanitizeFirestoreId(primary.externalMessageId).slice(0, 64),
+        primaryPostUrl: primary.postUrl.slice(0, 256),
+        primaryPublishedAt: primary.publishedAt.slice(0, 64),
+        primaryExcerpt: (primary.excerpt || sig.insight).slice(0, 500),
+      },
+    });
+  }
+
+  if (signalItems.length > 0) {
     try {
-      await firestoreCommitWrite(
-        sigPath,
-        {
-          id: sigId,
-          ownerId: authCtx.uid,
-          reportId: cleanReportId,
-          timeRange: report.timeRange,
-          insight: sig.insight.slice(0, 2000),
-          category: validSignalCategories.includes(sig.category) ? sig.category : 'BOURSE',
-          signalType: validSignalTypes.includes(sig.signalType) ? sig.signalType : 'WATCH',
-          independentSourcesCount: Math.max(1, Math.min(100, Math.floor(sig.independentSourcesCount || 1))),
-          primaryMessageDocId: sanitizeFirestoreId(primary.messageDocId),
-          primaryChannelUsername: (primary.channelUsername.startsWith('@')
-            ? primary.channelUsername
-            : `@${primary.channelUsername}`
-          ).slice(0, 68),
-          primaryChannelTitle: (primary.channelTitle || primary.channelUsername).slice(0, 200),
-          primaryExternalMessageId: sanitizeFirestoreId(primary.externalMessageId).slice(0, 64),
-          primaryPostUrl: primary.postUrl.slice(0, 256),
-          primaryPublishedAt: primary.publishedAt.slice(0, 64),
-          primaryExcerpt: (primary.excerpt || sig.insight).slice(0, 500),
-        },
-        {
-          mode: 'create',
-          includeCreatedAtTransform: true,
-        },
-        authCtx
-      );
+      await firestoreBatchCreateDocs(signalItems, authCtx);
     } catch (sigErr) {
       console.error('Signal persist warning:', sigErr instanceof Error ? sigErr.message : String(sigErr));
     }
-  });
-  await Promise.allSettled(signalWrites);
+  }
+  invalidateUserCache(authCtx.uid);
 }
 
 // ---------------- YOUTUBE CHANNELS & VIDEOS REPOSITORY ----------------
 
 export async function listYTChannelsFromFirestore(authCtx: FirestoreAuthContext): Promise<YouTubeChannel[]> {
+  const cached = getCachedUserValue<YouTubeChannel[]>(authCtx.uid, 'yt_channels');
+  if (cached) return cached;
   await ensureUserProfileDoc(authCtx);
   const docs = await firestoreListUserCollection('yt_channels', authCtx, 100);
-  return docs.map((d) => ({
+  const channels = docs.map((d) => ({
     id: String(d.id),
     handle: String(d.handle),
     channelId: d.channelId ? String(d.channelId) : undefined,
@@ -1064,6 +1576,7 @@ export async function listYTChannelsFromFirestore(authCtx: FirestoreAuthContext)
     errorMessage: d.errorMessage ? String(d.errorMessage) : undefined,
     lastSync: d.lastSync ? String(d.lastSync) : undefined,
   }));
+  return setCachedUserValue(authCtx.uid, 'yt_channels', channels);
 }
 
 export async function upsertYTChannelInFirestore(
@@ -1121,11 +1634,13 @@ export async function upsertYTChannelInFirestore(
       authCtx
     );
   }
+  invalidateUserCache(authCtx.uid);
 }
 
 export async function deleteYTChannelInFirestore(channelId: string, authCtx: FirestoreAuthContext): Promise<void> {
   const cleanId = sanitizeFirestoreId(channelId);
   await firestoreDeleteDoc(`users/${authCtx.uid}/yt_channels/${cleanId}`, authCtx);
+  invalidateUserCache(authCtx.uid);
 }
 
 function mapDocToYouTubeVideo(d: Record<string, any>): YouTubeVideo {
@@ -1153,6 +1668,22 @@ function mapDocToYouTubeVideo(d: Record<string, any>): YouTubeVideo {
       }
     : undefined;
 
+  const publishedIso =
+    typeof d.publishedIso === 'string' && d.publishedIso
+      ? d.publishedIso
+      : typeof d.createdAt === 'string' && d.createdAt
+        ? d.createdAt
+        : undefined;
+  const refMs = publishedIso ? Date.parse(publishedIso) : NaN;
+  const computedDaysAgo = Number.isFinite(refMs)
+    ? Math.max(0, Math.floor((Date.now() - refMs) / (24 * 60 * 60 * 1000)))
+    : Number(d.daysAgo ?? 0);
+
+  const relevanceVal =
+    d.marketRelevance === 'relevant' || d.marketRelevance === 'irrelevant' || d.marketRelevance === 'pending'
+      ? (d.marketRelevance as YouTubeMarketRelevance)
+      : undefined;
+
   return {
     id: String(d.id),
     sourceChannelId: d.sourceChannelId ? String(d.sourceChannelId) : undefined,
@@ -1161,23 +1692,32 @@ function mapDocToYouTubeVideo(d: Record<string, any>): YouTubeVideo {
     title: String(d.title),
     url: String(d.url),
     publishedAt: String(d.publishedAt),
-    daysAgo: Number(d.daysAgo ?? 0),
+    publishedIso,
+    daysAgo: computedDaysAgo,
     thumbnailUrl: d.thumbnailUrl ? String(d.thumbnailUrl) : `https://i.ytimg.com/vi/${d.id}/hqdefault.jpg`,
     hasTranscript: Boolean(d.hasTranscript),
     transcriptStatus:
       d.transcriptStatus === 'verified_transcript' ? 'verified_transcript' : 'transcript_unavailable',
     transcriptText: d.transcriptText ? String(d.transcriptText) : undefined,
+    marketRelevance: relevanceVal,
+    relevanceReason: d.relevanceReason ? String(d.relevanceReason) : undefined,
     analysisSource: d.analysisSource as any,
     analysis,
   };
 }
 
 export async function listYTVideosFromFirestore(authCtx: FirestoreAuthContext): Promise<YouTubeVideo[]> {
+  const cached = getCachedUserValue<YouTubeVideo[]>(authCtx.uid, 'yt_videos');
+  if (cached) return cached;
   await ensureUserProfileDoc(authCtx);
-  const docs = await firestoreListUserCollection('yt_videos', authCtx, 300);
+  const docs = await firestoreListUserCollection('yt_videos', authCtx, {
+    limit: 300,
+    orderByField: 'createdAt',
+    orderDirection: 'DESCENDING',
+  });
   const videos = docs.map(mapDocToYouTubeVideo);
   videos.sort((a, b) => (a.daysAgo ?? 0) - (b.daysAgo ?? 0));
-  return videos;
+  return setCachedUserValue(authCtx.uid, 'yt_videos', videos);
 }
 
 export async function createYTVideoInFirestore(
@@ -1195,6 +1735,12 @@ export async function createYTVideoInFirestore(
     typeof video.transcriptText === 'string' &&
     video.transcriptText.trim().length >= 40;
 
+  const estimatedPublishedIso =
+    video.publishedIso ||
+    (Number.isFinite(Date.parse(String(video.publishedAt || '')))
+      ? new Date(Date.parse(String(video.publishedAt))).toISOString()
+      : new Date(Date.now() - Math.max(0, Math.floor(video.daysAgo ?? 0)) * 24 * 60 * 60 * 1000).toISOString());
+
   const payload: Record<string, unknown> = {
     id: cleanId,
     ownerId: authCtx.uid,
@@ -1204,14 +1750,21 @@ export async function createYTVideoInFirestore(
     title: (video.title || 'ویدیوی یوتیوب').slice(0, 300),
     url: String(video.url).slice(0, 256),
     publishedAt: String(video.publishedAt || 'اخیر').slice(0, 64),
+    publishedIso: estimatedPublishedIso.slice(0, 64),
     daysAgo: Math.max(0, Math.min(3650, Math.floor(video.daysAgo ?? 0))),
     hasTranscript: hasVerifiedTranscript,
     transcriptStatus: hasVerifiedTranscript ? 'verified_transcript' : 'transcript_unavailable',
   };
 
   if (video.thumbnailUrl) payload.thumbnailUrl = video.thumbnailUrl.slice(0, 256);
+  if (video.marketRelevance && ['relevant', 'irrelevant', 'pending'].includes(video.marketRelevance)) {
+    payload.marketRelevance = video.marketRelevance;
+  }
+  if (video.relevanceReason && video.relevanceReason.trim().length > 0) {
+    payload.relevanceReason = video.relevanceReason.trim().slice(0, 500);
+  }
   if (hasVerifiedTranscript && video.transcriptText) {
-    payload.transcriptText = video.transcriptText.slice(0, 15000);
+    payload.transcriptText = video.transcriptText.slice(0, 120000);
   }
 
   // Only persist analysis if transcript is verified OR analysis came from direct Gemini video URL
@@ -1243,6 +1796,7 @@ export async function createYTVideoInFirestore(
       },
       authCtx
     );
+    invalidateUserCache(authCtx.uid);
     return true;
   } catch (err: any) {
     if (err?.httpStatus === 409 || String(err?.message || '').includes('ALREADY_EXISTS')) {
@@ -1256,45 +1810,129 @@ export async function updateYTVideoAnalysisInFirestore(
   videoId: string,
   analysis: YouTubeVideoAnalysis,
   analysisSource: 'captions' | 'gemini_video_url' | 'manual',
+  authCtx: FirestoreAuthContext,
+  relevance?: { marketRelevance: YouTubeMarketRelevance; relevanceReason?: string }
+): Promise<void> {
+  const cleanId = sanitizeFirestoreId(videoId);
+  const relPath = `users/${authCtx.uid}/yt_videos/${cleanId}`;
+
+  const data: Record<string, unknown> = {
+    bourseSentiment: analysis.bourseSentiment,
+    bourseScore: Math.max(-100, Math.min(100, Math.round(analysis.bourseScore || 0))),
+    goldSentiment: analysis.goldSentiment,
+    goldScore: Math.max(-100, Math.min(100, Math.round(analysis.goldScore || 0))),
+    warRiskLevel: analysis.warRiskLevel,
+    analysisSummary: (analysis.summary || '').slice(0, 2000),
+    analysisSource,
+    analysisDetailsJson: JSON.stringify({
+      warRiskSummary: analysis.warRiskSummary || '',
+      keyForecasts: analysis.keyForecasts || [],
+      mentionedTickers: analysis.mentionedTickers || [],
+      focusedIndustry: analysis.focusedIndustry,
+      analyzedAt: analysis.analyzedAt,
+    }).slice(0, 4000),
+  };
+
+  const updateFieldPaths = [
+    'bourseSentiment',
+    'bourseScore',
+    'goldSentiment',
+    'goldScore',
+    'warRiskLevel',
+    'analysisSummary',
+    'analysisSource',
+    'analysisDetailsJson',
+  ];
+
+  if (relevance?.marketRelevance) {
+    data.marketRelevance = relevance.marketRelevance;
+    updateFieldPaths.push('marketRelevance');
+  }
+  if (relevance?.relevanceReason && relevance.relevanceReason.trim().length > 0) {
+    data.relevanceReason = relevance.relevanceReason.trim().slice(0, 500);
+    updateFieldPaths.push('relevanceReason');
+  }
+
+  await firestoreCommitWrite(
+    relPath,
+    data,
+    {
+      mode: 'update',
+      updateFieldPaths,
+      includeUpdatedAtTransform: true,
+    },
+    authCtx
+  );
+  invalidateUserCache(authCtx.uid);
+}
+
+export async function upgradeYTVideoTranscriptInFirestore(
+  videoId: string,
+  transcriptText: string,
+  authCtx: FirestoreAuthContext,
+  relevance?: { marketRelevance?: YouTubeMarketRelevance; relevanceReason?: string }
+): Promise<void> {
+  const cleanTranscript = String(transcriptText || '').trim().slice(0, 120000);
+  if (cleanTranscript.length < 40) {
+    throw new Error('متن زیرنویس برای ثبت رسمی باید حداقل ۴۰ کاراکتر باشد.');
+  }
+  const cleanId = sanitizeFirestoreId(videoId);
+  const relPath = `users/${authCtx.uid}/yt_videos/${cleanId}`;
+
+  const data: Record<string, unknown> = {
+    hasTranscript: true,
+    transcriptStatus: 'verified_transcript',
+    transcriptText: cleanTranscript,
+  };
+  const updateFieldPaths = ['hasTranscript', 'transcriptStatus', 'transcriptText'];
+
+  if (relevance?.marketRelevance) {
+    data.marketRelevance = relevance.marketRelevance;
+    updateFieldPaths.push('marketRelevance');
+  }
+  if (relevance?.relevanceReason && relevance.relevanceReason.trim().length > 0) {
+    data.relevanceReason = relevance.relevanceReason.trim().slice(0, 500);
+    updateFieldPaths.push('relevanceReason');
+  }
+
+  await firestoreCommitWrite(
+    relPath,
+    data,
+    {
+      mode: 'update',
+      updateFieldPaths,
+      includeUpdatedAtTransform: true,
+    },
+    authCtx
+  );
+  invalidateUserCache(authCtx.uid);
+}
+
+export async function updateYTVideoRelevanceInFirestore(
+  videoId: string,
+  marketRelevance: YouTubeMarketRelevance,
+  relevanceReason: string,
   authCtx: FirestoreAuthContext
 ): Promise<void> {
   const cleanId = sanitizeFirestoreId(videoId);
   const relPath = `users/${authCtx.uid}/yt_videos/${cleanId}`;
 
+  const data: Record<string, unknown> = {
+    marketRelevance,
+    relevanceReason: (relevanceReason || '').trim().slice(0, 500) || 'بررسی موضوعی انجام شد.',
+  };
+
   await firestoreCommitWrite(
     relPath,
-    {
-      bourseSentiment: analysis.bourseSentiment,
-      bourseScore: Math.max(-100, Math.min(100, Math.round(analysis.bourseScore || 0))),
-      goldSentiment: analysis.goldSentiment,
-      goldScore: Math.max(-100, Math.min(100, Math.round(analysis.goldScore || 0))),
-      warRiskLevel: analysis.warRiskLevel,
-      analysisSummary: (analysis.summary || '').slice(0, 2000),
-      analysisSource,
-      analysisDetailsJson: JSON.stringify({
-        warRiskSummary: analysis.warRiskSummary || '',
-        keyForecasts: analysis.keyForecasts || [],
-        mentionedTickers: analysis.mentionedTickers || [],
-        focusedIndustry: analysis.focusedIndustry,
-        analyzedAt: analysis.analyzedAt,
-      }).slice(0, 4000),
-    },
+    data,
     {
       mode: 'update',
-      updateFieldPaths: [
-        'bourseSentiment',
-        'bourseScore',
-        'goldSentiment',
-        'goldScore',
-        'warRiskLevel',
-        'analysisSummary',
-        'analysisSource',
-        'analysisDetailsJson',
-      ],
+      updateFieldPaths: ['marketRelevance', 'relevanceReason'],
       includeUpdatedAtTransform: true,
     },
     authCtx
   );
+  invalidateUserCache(authCtx.uid);
 }
 
 // ---------------- SCHEDULER JOB STATE & ATOMIC DISTRIBUTED LOCK ----------------
@@ -1520,43 +2158,84 @@ export async function releaseSchedulerLock(
 ): Promise<void> {
   const relPath = `users/${authCtx.uid}/jobs/${JOB_DOC_ID}`;
   const finishedAt = new Date().toISOString();
+  const basePayload: Record<string, unknown> = {
+    status: outcome.status,
+    lockOwner: runId,
+    lockedUntilMs: 0,
+    lastFinishedAt: finishedAt,
+    newMessagesCount: Math.max(0, Math.floor(outcome.newMessagesCount)),
+    duplicateMessagesCount: Math.max(0, Math.floor(outcome.duplicateMessagesCount)),
+    lastError: (outcome.lastError || '').slice(0, 500),
+  };
+  if (outcome.lastReportId !== undefined) {
+    basePayload.lastReportId = outcome.lastReportId.slice(0, 128);
+  }
 
-  await firestoreCommitWrite(
-    relPath,
-    {
-      status: outcome.status,
-      lockOwner: runId,
-      lockedUntilMs: 0,
-      lastFinishedAt: finishedAt,
-      newMessagesCount: Math.max(0, Math.floor(outcome.newMessagesCount)),
-      duplicateMessagesCount: Math.max(0, Math.floor(outcome.duplicateMessagesCount)),
-      lastReportId: (outcome.lastReportId || '').slice(0, 128),
-      lastError: (outcome.lastError || '').slice(0, 500),
-    },
-    {
-      mode: 'update',
-      updateFieldPaths: [
-        'status',
-        'lockOwner',
-        'lockedUntilMs',
-        'lastFinishedAt',
-        'newMessagesCount',
-        'duplicateMessagesCount',
-        'lastReportId',
-        'lastError',
-      ],
-      includeUpdatedAtTransform: true,
-    },
-    authCtx
-  );
+  if (authCtx.mode === 'admin_adc') {
+    const ref = getAdminDb().doc(relPath);
+    await getAdminDb().runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists) return;
+      const currentOwner = String(snap.data()?.lockOwner || '');
+      if (currentOwner !== runId) {
+        console.warn(`[SchedulerLock] Skipping release: lockOwner mismatch (${currentOwner} !== ${runId})`);
+        return;
+      }
+      tx.update(ref, {
+        ...basePayload,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+    });
+    return;
+  }
+
+  const existing = await firestoreGetDoc(relPath, authCtx);
+  if (!existing) return;
+  if (String(existing.lockOwner || '') !== runId) {
+    console.warn(`[SchedulerLock] Skipping release: lockOwner mismatch (${existing.lockOwner} !== ${runId})`);
+    return;
+  }
+
+  const updateFieldPaths = [
+    'status',
+    'lockOwner',
+    'lockedUntilMs',
+    'lastFinishedAt',
+    'newMessagesCount',
+    'duplicateMessagesCount',
+    ...(outcome.lastReportId !== undefined ? ['lastReportId'] : []),
+    'lastError',
+  ];
+
+  try {
+    await firestoreCommitWrite(
+      relPath,
+      basePayload,
+      {
+        mode: 'update',
+        updateFieldPaths,
+        includeUpdatedAtTransform: true,
+        preconditionUpdateTime: existing.__updateTime,
+      },
+      authCtx
+    );
+  } catch (err: any) {
+    if (err?.httpStatus === 412 || String(err?.message || '').includes('FAILED_PRECONDITION')) {
+      console.warn('[SchedulerLock] Concurrent update detected during release; preserving newer lock owner.');
+      return;
+    }
+    throw err;
+  }
 }
 
 // ---------------- ANALYTICAL WEBSITES & WEB ARTICLES REPOSITORY ----------------
 
 export async function listWebSourcesFromFirestore(authCtx: FirestoreAuthContext): Promise<WebSource[]> {
+  const cached = getCachedUserValue<WebSource[]>(authCtx.uid, 'web_sources');
+  if (cached) return cached;
   await ensureUserProfileDoc(authCtx);
   const docs = await firestoreListUserCollection('web_sources', authCtx, 100);
-  return docs.map((d) => ({
+  const sources = docs.map((d) => ({
     id: String(d.id),
     url: String(d.url),
     domain: String(d.domain),
@@ -1571,6 +2250,7 @@ export async function listWebSourcesFromFirestore(authCtx: FirestoreAuthContext)
     errorMessage: d.errorMessage ? String(d.errorMessage) : undefined,
     lastSync: d.lastSync ? String(d.lastSync) : undefined,
   }));
+  return setCachedUserValue(authCtx.uid, 'web_sources', sources);
 }
 
 export async function upsertWebSourceInFirestore(
@@ -1652,6 +2332,7 @@ export async function upsertWebSourceInFirestore(
       authCtx
     );
   }
+  invalidateUserCache(authCtx.uid);
 }
 
 export async function toggleWebSourceInFirestore(
@@ -1671,6 +2352,7 @@ export async function toggleWebSourceInFirestore(
     },
     authCtx
   );
+  invalidateUserCache(authCtx.uid);
 }
 
 export async function deleteWebSourceInFirestore(
@@ -1679,6 +2361,7 @@ export async function deleteWebSourceInFirestore(
 ): Promise<void> {
   const cleanId = sanitizeFirestoreId(sourceId);
   await firestoreDeleteDoc(`users/${authCtx.uid}/web_sources/${cleanId}`, authCtx);
+  invalidateUserCache(authCtx.uid);
 }
 
 function mapDocToWebArticle(d: Record<string, any>): WebArticle {
@@ -1730,11 +2413,17 @@ function mapDocToWebArticle(d: Record<string, any>): WebArticle {
 }
 
 export async function listWebArticlesFromFirestore(authCtx: FirestoreAuthContext): Promise<WebArticle[]> {
+  const cached = getCachedUserValue<WebArticle[]>(authCtx.uid, 'web_articles');
+  if (cached) return cached;
   await ensureUserProfileDoc(authCtx);
-  const docs = await firestoreListUserCollection('web_articles', authCtx, 300);
+  const docs = await firestoreListUserCollection('web_articles', authCtx, {
+    limit: 300,
+    orderByField: 'publishedAt',
+    orderDirection: 'DESCENDING',
+  });
   const articles = docs.map(mapDocToWebArticle);
   articles.sort((a, b) => new Date(b.publishedAt).getTime() - new Date(a.publishedAt).getTime());
-  return articles;
+  return setCachedUserValue(authCtx.uid, 'web_articles', articles);
 }
 
 export async function createWebArticleInFirestore(
@@ -1794,6 +2483,7 @@ export async function createWebArticleInFirestore(
       },
       authCtx
     );
+    invalidateUserCache(authCtx.uid);
     return true;
   } catch (err: any) {
     if (err?.httpStatus === 409 || String(err?.message || '').includes('ALREADY_EXISTS')) {
@@ -1843,5 +2533,6 @@ export async function updateWebArticleAnalysisInFirestore(
     },
     authCtx
   );
+  invalidateUserCache(authCtx.uid);
 }
 

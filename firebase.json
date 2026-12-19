@@ -1,0 +1,7 @@
+{
+  "firestore": {
+    "database": "ai-studio-telemarketaitele-573ff70f-bb87-4aba-9732-fb2ce7cf28a3",
+    "rules": "firestore.rules",
+    "indexes": "firestore.indexes.json"
+  }
+}

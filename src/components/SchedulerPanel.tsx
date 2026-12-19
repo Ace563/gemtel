@@ -21,6 +21,7 @@ import type {
 interface SchedulerPanelProps {
   jobState: SchedulerJobState | null;
   autoOverview: AutoScheduleOverview | null;
+  currentUserUid?: string;
   loading: boolean;
   running: boolean;
   runningScheduleType: AutoScheduleType | null;
@@ -42,6 +43,7 @@ const WEEKDAY_OPTIONS: Array<{ value: number; label: string }> = [
 ];
 
 const SCHEDULE_LABELS: Record<AutoScheduleType, { title: string; range: string }> = {
+  news_sync: { title: 'همگام‌سازی اخبار', range: 'تلگرام · یوتیوب · وب' },
   daily: { title: 'تحلیل روزانه', range: 'بازه ۲۴ ساعته' },
   weekly: { title: 'تحلیل هفتگی', range: 'بازه ۷ روزه' },
   monthly: { title: 'تحلیل ماهانه', range: 'بازه ۳۰ روزه' },
@@ -54,9 +56,13 @@ const TRIGGER_LABELS: Record<AutoScheduleTriggerSource, string> = {
   manual: 'اجرای دستی',
 };
 
+const NEWS_SYNC_INTERVAL_OPTIONS = [1, 2, 3, 6] as const;
+const RUNTIME_SA_EMAIL = 'ais-sandbox@ais-europe-west2-315e4ef8f0a44.iam.gserviceaccount.com';
+
 export const SchedulerPanel: React.FC<SchedulerPanelProps> = ({
   jobState,
   autoOverview,
+  currentUserUid,
   loading,
   running,
   runningScheduleType,
@@ -67,6 +73,9 @@ export const SchedulerPanel: React.FC<SchedulerPanelProps> = ({
   onRefreshState,
 }) => {
   const cfg = autoOverview?.config;
+
+  const [newsSyncEnabled, setNewsSyncEnabled] = useState(true);
+  const [newsSyncIntervalHours, setNewsSyncIntervalHours] = useState(3);
 
   const [dailyEnabled, setDailyEnabled] = useState(true);
   const [dailyHour, setDailyHour] = useState(22);
@@ -84,9 +93,12 @@ export const SchedulerPanel: React.FC<SchedulerPanelProps> = ({
 
   const [syncSources, setSyncSources] = useState(true);
   const [runPaperTrading, setRunPaperTrading] = useState(true);
+  const [copiedSa, setCopiedSa] = useState(false);
 
   useEffect(() => {
     if (!cfg) return;
+    setNewsSyncEnabled(cfg.newsSyncEnabled);
+    setNewsSyncIntervalHours(cfg.newsSyncIntervalHours || 3);
     setDailyEnabled(cfg.dailyEnabled);
     setDailyHour(cfg.dailyHour);
     setDailyMinute(cfg.dailyMinute);
@@ -104,6 +116,8 @@ export const SchedulerPanel: React.FC<SchedulerPanelProps> = ({
 
   const handleSave = async () => {
     await onSaveAutoConfig({
+      newsSyncEnabled,
+      newsSyncIntervalHours,
       dailyEnabled,
       dailyHour,
       dailyMinute,
@@ -119,6 +133,27 @@ export const SchedulerPanel: React.FC<SchedulerPanelProps> = ({
       runPaperTrading,
     });
   };
+
+  const handleCopySa = async () => {
+    try {
+      await navigator.clipboard.writeText(RUNTIME_SA_EMAIL);
+      setCopiedSa(true);
+      window.setTimeout(() => setCopiedSa(false), 2000);
+    } catch {
+      // Ignore clipboard error
+    }
+  };
+
+  const unattendedRuns = (autoOverview?.runs || []).filter(
+    (r) => r.triggerSource === 'server_cron' || r.triggerSource === 'cloud_scheduler'
+  );
+  const latestUnattendedRun = unattendedRuns[0];
+  const needsIamPermission = Boolean(
+    latestUnattendedRun &&
+      latestUnattendedRun.status === 'failed' &&
+      String(latestUnattendedRun.errorMessage || '').includes('PERMISSION_DENIED')
+  );
+  const displayUid = currentUserUid || '<FIREBASE_UID>';
 
   const isLockedActive = Boolean(
     jobState && jobState.status === 'running' && jobState.lockedUntilMs > Date.now()
@@ -197,7 +232,7 @@ export const SchedulerPanel: React.FC<SchedulerPanelProps> = ({
               زمان‌بندی خودکار روزانه، هفتگی و ماهانه (بدون دخالت دستی)
             </h2>
             <p className="text-xs text-slate-400 max-w-2xl leading-relaxed">
-              زمان‌بند داخلی سرور هر ۶۰ ثانیه تقویم شمسی و ساعت تهران را بررسی می‌کند و در سررسید مقرر، همگام‌سازی منابع، تولید گزارش تحلیلی جمینای و پردازش سبد آزمایشی را به‌صورت یکجا و غیرتکراری اجرا می‌کند.
+              اخبار کانال‌ها، یوتیوب و سایت‌ها به‌صورت دوره‌ای هر چند ساعت بدون تولید گزارش همگام‌سازی می‌شوند و گزارش کامل تحلیلی در ساعت مقرر تهران تولید می‌شود؛ همچنین در صورت بسته‌بودن مرورگر، Cloud Scheduler و جبران خودکار هنگام ورود، اخبار و گزارش‌های جاافتاده را تکمیل می‌کنند.
             </p>
           </div>
 
@@ -252,10 +287,86 @@ export const SchedulerPanel: React.FC<SchedulerPanelProps> = ({
             آخرین پایش سرور: {formatIso(cfg?.lastCheckedAt)}
           </div>
         </div>
+
+        {needsIamPermission && (
+          <div className="bg-[#0B111E] border border-amber-700/60 rounded-lg p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2 text-amber-300 font-semibold">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>نیاز به مجوز Firestore برای آپدیت خودکار در نبود شما</span>
+              </div>
+              <p className="text-slate-300 leading-relaxed">
+                آخرین اجرای خودکار سرور با خطای دسترسی Firestore مواجه شد. در کنسول Google Cloud (بخش IAM)، نقش{' '}
+                <code dir="ltr" className="text-amber-300 font-mono">roles/datastore.user</code>{' '}
+                را به سرویس‌اکانت زیر اختصاص دهید تا آپدیت خودکار هنگام بسته بودن مرورگر بدون خطا انجام شود:
+              </p>
+              <div dir="ltr" className="font-mono text-[11px] text-slate-200 break-all pt-0.5">
+                {RUNTIME_SA_EMAIL}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={handleCopySa}
+              className="px-3 py-1.5 rounded-lg border border-slate-700 bg-[#111827] hover:bg-slate-800 text-slate-200 font-medium whitespace-nowrap shrink-0 self-start lg:self-center"
+            >
+              {copiedSa ? 'کپی شد' : 'کپی ایمیل سرویس‌اکانت'}
+            </button>
+          </div>
+        )}
       </section>
 
-      {/* 3 Schedule Cards: Daily, Weekly, Monthly */}
-      <section className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+      {/* 4 Schedule Cards: Periodic News Sync, Daily, Weekly, Monthly */}
+      <section className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
+        {/* Periodic News Sync Card */}
+        <div className="bg-[#111827] border border-slate-800 rounded-xl p-5 flex flex-col justify-between gap-4">
+          <div className="space-y-4">
+            <div className="flex items-start justify-between gap-3 border-b border-slate-800 pb-3">
+              <div>
+                <h3 className="text-sm font-bold text-white">همگام‌سازی اخبار</h3>
+                <div className="text-xs text-slate-400 mt-0.5">تلگرام · یوتیوب · وب (سبک)</div>
+              </div>
+              <label className="inline-flex items-center gap-1.5 text-xs text-slate-200 cursor-pointer shrink-0">
+                <input
+                  type="checkbox"
+                  checked={newsSyncEnabled}
+                  onChange={(e) => setNewsSyncEnabled(e.target.checked)}
+                  className="rounded border-slate-700 bg-[#0B111E] text-blue-600"
+                />
+                <span>{newsSyncEnabled ? 'فعال' : 'غیرفعال'}</span>
+              </label>
+            </div>
+
+            <div className="space-y-2 text-xs">
+              <label className="block text-slate-400">بازه دریافت خودکار اخبار</label>
+              <select
+                value={newsSyncIntervalHours}
+                onChange={(e) => setNewsSyncIntervalHours(Number(e.target.value))}
+                className="w-full bg-[#0B111E] border border-slate-800 rounded-lg px-3 py-2 text-slate-100 focus:outline-none focus:border-blue-500"
+              >
+                {NEWS_SYNC_INTERVAL_OPTIONS.map((hrs) => (
+                  <option key={hrs} value={hrs}>
+                    هر {hrs} ساعت (به وقت تهران)
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div className="border-t border-slate-800 pt-3 flex items-center justify-between gap-2 text-xs">
+            <span className="text-slate-400 truncate">
+              نوبت بعدی: <span className="text-slate-200">{autoOverview?.nextRuns.newsSync || '—'}</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => onRunAutoSchedule('news_sync')}
+              disabled={anyBusy}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-700 bg-[#0B111E] hover:bg-slate-800 text-slate-200 font-medium transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+            >
+              <Play className="w-3 h-3" />
+              <span>{runningScheduleType === 'news_sync' ? 'در حال دریافت...' : 'دریافت فوری'}</span>
+            </button>
+          </div>
+        </div>
         {/* Daily Card */}
         <div className="bg-[#111827] border border-slate-800 rounded-xl p-5 flex flex-col justify-between gap-4">
           <div className="space-y-4">
@@ -553,13 +664,17 @@ export const SchedulerPanel: React.FC<SchedulerPanelProps> = ({
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 text-xs">
           <div className="space-y-2">
-            <div className="font-semibold text-slate-200">زمان‌بندی پیشنهادی Cloud Scheduler (TimeZone: Asia/Tehran)</div>
+            <div className="font-semibold text-slate-200">
+              زمان‌بندی پیشنهادی Cloud Scheduler (حتماً TimeZone: Asia/Tehran تنظیم شود)
+            </div>
             <pre
               dir="ltr"
               className="bg-[#0B111E] border border-slate-800 rounded-lg p-3.5 font-mono text-[11px] text-slate-300 overflow-x-auto leading-relaxed"
-            >{`Daily (22:00):   0 22 * * *    -> { "scheduleType": "daily" }
-Weekly (Fri):    15 22 * * 5   -> { "scheduleType": "weekly" }
-Monthly (Jalali): 30 22 20-23 * * -> { "scheduleType": "monthly" }`}</pre>
+            >{`Time zone: Asia/Tehran
+News Sync (3h):   0 */3 * * *  -> { "scheduleType": "news_sync", "targetUid": "${displayUid}" }
+Daily (22:00):    0 22 * * *   -> { "scheduleType": "daily", "targetUid": "${displayUid}" }
+Weekly (Fri):     15 22 * * 5  -> { "scheduleType": "weekly", "targetUid": "${displayUid}" }
+Monthly (Jalali): 30 22 20-23 * * -> { "scheduleType": "monthly", "targetUid": "${displayUid}" }`}</pre>
           </div>
 
           <div className="space-y-2">
@@ -572,7 +687,7 @@ Headers:
   Content-Type: application/json
   X-Scheduler-Secret: <CRON_SECRET>
 Body:
-  { "scheduleType": "daily", "targetUid": "<FIREBASE_UID>" }`}</pre>
+  { "scheduleType": "news_sync", "targetUid": "${displayUid}" }`}</pre>
           </div>
         </div>
       </section>

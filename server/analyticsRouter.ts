@@ -7,6 +7,12 @@ import {
   listReportsFromFirestore,
   type FirestoreAuthContext,
 } from './firestoreStore.ts';
+import { asyncHandler } from './utils.ts';
+import {
+  fetchLiveMarketMacroSnapshot,
+  type LiveMarketMacroSnapshot,
+} from './marketRealityService.ts';
+import { getTehranTimeRuleStatus } from './paperConstants.ts';
 
 export interface AnalyticsAuthenticatedRequest extends Request {
   authCtx?: FirestoreAuthContext;
@@ -49,7 +55,7 @@ async function upsertSqlUser(uid: string, email?: string): Promise<void> {
 /**
  * 1. GET /api/analytics/overview
  */
-router.get('/overview', async (req: AnalyticsAuthenticatedRequest, res: Response) => {
+router.get('/overview', asyncHandler(async (req: AnalyticsAuthenticatedRequest, res: Response) => {
   const authCtx = req.authCtx;
   if (!authCtx?.uid) {
     return res.status(401).json({ error: 'احراز هویت نامعتبر است.' });
@@ -127,12 +133,12 @@ router.get('/overview', async (req: AnalyticsAuthenticatedRequest, res: Response
       sqlUnavailable: true,
     });
   }
-});
+}));
 
 /**
  * 2. POST /api/analytics/sync (Batch Size = 5, reads from authenticated Firestore user context, never fabricates old stances)
  */
-router.post('/sync', async (req: AnalyticsAuthenticatedRequest, res: Response) => {
+router.post('/sync', asyncHandler(async (req: AnalyticsAuthenticatedRequest, res: Response) => {
   const authCtx = req.authCtx;
   if (!authCtx?.uid) {
     return res.status(401).json({ error: 'احراز هویت نامعتبر است.' });
@@ -267,12 +273,12 @@ router.post('/sync', async (req: AnalyticsAuthenticatedRequest, res: Response) =
       sqlUnavailable: true,
     });
   }
-});
+}));
 
 /**
  * 3. POST /api/analytics/market-reality
  */
-router.post('/market-reality', async (req: AnalyticsAuthenticatedRequest, res: Response) => {
+router.post('/market-reality', asyncHandler(async (req: AnalyticsAuthenticatedRequest, res: Response) => {
   const authCtx = req.authCtx;
   if (!authCtx?.uid) {
     return res.status(401).json({ error: 'احراز هویت نامعتبر است.' });
@@ -355,12 +361,273 @@ router.post('/market-reality', async (req: AnalyticsAuthenticatedRequest, res: R
       sqlUnavailable: true,
     });
   }
-});
+}));
+
+function getTehranDayKey(date: Date): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Tehran',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(date);
+  } catch {
+    return date.toISOString().slice(0, 10);
+  }
+}
+
+export async function autoCalibrateUserMarketReality(
+  userId: string,
+  userEmail?: string,
+  options?: {
+    targetReportId?: string;
+    isExplicitAction?: boolean;
+  }
+): Promise<{
+  updatedCount: number;
+  snapshot: typeof schema.marketSnapshots.$inferSelect | null;
+  macro: LiveMarketMacroSnapshot;
+  partialWarning?: string;
+  message: string;
+}> {
+  await upsertSqlUser(userId, userEmail);
+  const macro = await fetchLiveMarketMacroSnapshot();
+
+  const hasTsetmc = macro.tedpixChangePct !== null || macro.equalWeightChangePct !== null;
+  const hasGoldFx = macro.usdFreeChangePct !== null || macro.gold18kChangePct !== null;
+
+  if (!hasTsetmc && !hasGoldFx && !(macro.isBourseClosed && options?.isExplicitAction)) {
+    return {
+      updatedCount: 0,
+      snapshot: null,
+      macro,
+      partialWarning: macro.warnings.join(' · ') || 'دریافت داده زنده بازار ناموفق بود.',
+      message: 'داده زنده بازار از شبکه دریافت نشد؛ در صورت نیاز می‌توانید مقادیر را دستی ثبت کنید.',
+    };
+  }
+
+  // On automatic background runs during active market mornings before 12:00 Tehran, avoid stamping TSETMC before trading matures
+  const clock = getTehranTimeRuleStatus();
+
+  if (
+    macro.isBourseClosed &&
+    !hasGoldFx &&
+    !options?.isExplicitAction
+  ) {
+    return {
+      updatedCount: 0,
+      snapshot: null,
+      macro,
+      partialWarning: macro.warnings.join(' · ') || undefined,
+      message: 'بازار سهام در تعطیلی آخر هفته است و نرخ آزاد دریافت نشد.',
+    };
+  }
+
+  const recentSnapshots = await db
+    .select()
+    .from(schema.marketSnapshots)
+    .where(eq(schema.marketSnapshots.userId, userId))
+    .orderBy(desc(schema.marketSnapshots.reportTimestamp))
+    .limit(10);
+
+  if (recentSnapshots.length === 0) {
+    return {
+      updatedCount: 0,
+      snapshot: null,
+      macro,
+      partialWarning: macro.warnings.join(' · ') || undefined,
+      message: 'اسنپ‌شاتی برای ثبت خودکار واقعیت بازار یافت نشد.',
+    };
+  }
+
+  const todayKey = getTehranDayKey(new Date());
+  const isTehranWeekendDate = (d: Date): boolean => {
+    try {
+      const wd = new Intl.DateTimeFormat('en-US', {
+        timeZone: 'Asia/Tehran',
+        weekday: 'short',
+      }).format(d);
+      return wd === 'Thu' || wd === 'Fri';
+    } catch {
+      return false;
+    }
+  };
+
+  let targets: Array<typeof schema.marketSnapshots.$inferSelect> = [];
+
+  if (options?.targetReportId) {
+    const matched = recentSnapshots.find((s) => s.reportId === String(options.targetReportId));
+    if (matched) targets = [matched];
+  } else {
+    targets = recentSnapshots.filter(
+      (s) =>
+        s.actualSource === 'consensus_fallback' &&
+        getTehranDayKey(new Date(s.reportTimestamp)) === todayKey
+    );
+    if (targets.length === 0 && options?.isExplicitAction) {
+      const latestPending = recentSnapshots.find((s) => s.actualSource === 'consensus_fallback');
+      if (latestPending) targets = [latestPending];
+    }
+  }
+
+  if (targets.length === 0) {
+    return {
+      updatedCount: 0,
+      snapshot: null,
+      macro,
+      partialWarning: macro.warnings.join(' · ') || undefined,
+      message: 'اسنپ‌شات در انتظار کالیبراسیون برای امروز یافت نشد.',
+    };
+  }
+
+  let updatedSnapshot: typeof schema.marketSnapshots.$inferSelect | null = null;
+  let updatedCount = 0;
+
+  for (const snap of targets) {
+    const isManual = snap.actualSource === 'manual_eod';
+    if (isManual && !options?.isExplicitAction) {
+      continue;
+    }
+
+    const snapDate = new Date(snap.reportTimestamp);
+    const snapIsWeekend = isTehranWeekendDate(snapDate);
+    const snapDayKey = getTehranDayKey(snapDate);
+    const allowTsetmcForSnap =
+      !snapIsWeekend &&
+      (Boolean(options?.isExplicitAction) || snapDayKey !== todayKey || clock.tehranHour >= 12);
+
+    const effectiveTedpix = allowTsetmcForSnap ? macro.tedpixChangePct : null;
+    const effectiveEqualWeight = allowTsetmcForSnap ? macro.equalWeightChangePct : null;
+
+    const nextClosed = isManual
+      ? snap.isBourseClosed
+      : snapIsWeekend
+        ? true
+        : effectiveTedpix === null && effectiveEqualWeight === null
+          ? snap.isBourseClosed
+          : false;
+
+    const nextTedpix = isManual
+      ? snap.tedpixChangePct ?? (nextClosed ? null : effectiveTedpix)
+      : nextClosed
+        ? null
+        : (effectiveTedpix ?? snap.tedpixChangePct);
+
+    const nextEqualWeight = isManual
+      ? snap.equalWeightChangePct ?? (nextClosed ? null : effectiveEqualWeight)
+      : nextClosed
+        ? null
+        : (effectiveEqualWeight ?? snap.equalWeightChangePct);
+
+    const nextUsd = isManual
+      ? snap.usdFreeChangePct ?? macro.usdFreeChangePct
+      : (macro.usdFreeChangePct ?? snap.usdFreeChangePct);
+
+    const nextGold = isManual
+      ? snap.gold18kChangePct ?? macro.gold18kChangePct
+      : (macro.gold18kChangePct ?? snap.gold18kChangePct);
+
+    const hasAnyUpdate =
+      nextTedpix !== snap.tedpixChangePct ||
+      nextEqualWeight !== snap.equalWeightChangePct ||
+      nextUsd !== snap.usdFreeChangePct ||
+      nextGold !== snap.gold18kChangePct ||
+      nextClosed !== snap.isBourseClosed ||
+      snap.actualSource === 'consensus_fallback';
+
+    if (!hasAnyUpdate) continue;
+
+    const [saved] = await db
+      .update(schema.marketSnapshots)
+      .set({
+        tedpixChangePct: nextTedpix,
+        equalWeightChangePct: nextEqualWeight,
+        isBourseClosed: nextClosed,
+        usdFreeChangePct: nextUsd,
+        gold18kChangePct: nextGold,
+        actualSource: isManual ? 'manual_eod' : 'api',
+      })
+      .where(eq(schema.marketSnapshots.id, snap.id))
+      .returning();
+
+    if (saved) {
+      updatedSnapshot = saved;
+      updatedCount++;
+    }
+  }
+
+  if (updatedCount > 0) {
+    await recalculateUserChannelScores(db, userId);
+  }
+
+  const partialWarning =
+    macro.warnings.length > 0 ? macro.warnings.join(' · ') : undefined;
+
+  let message = 'داده‌های واقعی بازار دریافت و کالیبره شد.';
+  if (updatedCount === 0) {
+    message = 'تغییر جدیدی برای ثبت روی اسنپ‌شات انتخابی وجود نداشت (مقادیر دستی حفظ شدند).';
+  } else if (hasTsetmc && !hasGoldFx) {
+    message =
+      'شاخص‌های بورس تهران از TSETMC دریافت شد؛ نرخ دلار آزاد و طلا در دسترس نبود و قابل تکمیل دستی است.';
+  }
+
+  return {
+    updatedCount,
+    snapshot: updatedSnapshot,
+    macro,
+    partialWarning,
+    message,
+  };
+}
+
+/**
+ * 3b. POST /api/analytics/auto-market-reality
+ */
+router.post(
+  '/auto-market-reality',
+  asyncHandler(async (req: AnalyticsAuthenticatedRequest, res: Response) => {
+    const authCtx = req.authCtx;
+    if (!authCtx?.uid) {
+      return res.status(401).json({ error: 'احراز هویت نامعتبر است.' });
+    }
+
+    try {
+      const targetReportId =
+        typeof req.body?.reportId === 'string' && req.body.reportId.trim()
+          ? req.body.reportId.trim()
+          : undefined;
+
+      const result = await autoCalibrateUserMarketReality(
+        authCtx.uid,
+        authCtx.mode === 'user_token' ? authCtx.email : undefined,
+        {
+          targetReportId,
+          isExplicitAction: true,
+        }
+      );
+
+      return res.json({
+        success: result.updatedCount > 0 || result.macro.tedpixChangePct !== null || result.macro.gold18kChangePct !== null,
+        updatedCount: result.updatedCount,
+        snapshot: result.snapshot,
+        macro: result.macro,
+        partialWarning: result.partialWarning,
+        message: result.message,
+      });
+    } catch (err) {
+      console.error('[POST /api/analytics/auto-market-reality]:', err);
+      return res.status(503).json({
+        error: 'خطا در دریافت خودکار داده‌های بازار.',
+        sqlUnavailable: true,
+      });
+    }
+  })
+);
 
 /**
  * 4. POST /api/analytics/recalculate
  */
-router.post('/recalculate', async (req: AnalyticsAuthenticatedRequest, res: Response) => {
+router.post('/recalculate', asyncHandler(async (req: AnalyticsAuthenticatedRequest, res: Response) => {
   const authCtx = req.authCtx;
   if (!authCtx?.uid) {
     return res.status(401).json({ error: 'احراز هویت نامعتبر است.' });
@@ -377,12 +644,12 @@ router.post('/recalculate', async (req: AnalyticsAuthenticatedRequest, res: Resp
       sqlUnavailable: true,
     });
   }
-});
+}));
 
 /**
  * 5. GET /api/analytics/channels/:channelId
  */
-router.get('/channels/:channelId', async (req: AnalyticsAuthenticatedRequest, res: Response) => {
+router.get('/channels/:channelId', asyncHandler(async (req: AnalyticsAuthenticatedRequest, res: Response) => {
   const authCtx = req.authCtx;
   if (!authCtx?.uid) {
     return res.status(401).json({ error: 'احراز هویت نامعتبر است.' });
@@ -461,6 +728,6 @@ router.get('/channels/:channelId', async (req: AnalyticsAuthenticatedRequest, re
       sqlUnavailable: true,
     });
   }
-});
+}));
 
 export default router;
