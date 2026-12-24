@@ -1,5 +1,6 @@
 import type { PaperMarketTick } from '../src/types/index.ts';
 import { inferAssetClassFromSymbol } from './paperConstants.ts';
+import { getBrsApiTickForSymbol, getBrsApiTicksForSymbols } from './brsApiService.ts';
 import { pLimit } from './utils.ts';
 
 const TSETMC_HEADERS = {
@@ -232,10 +233,23 @@ async function fetchLiveShakhesbanTick(rawSymbol: string): Promise<LiveTickFetch
  * دریافت مستقیم آخرین قیمت، حجم روز، میانگین حجم ۲۰ روزه و دامنه مجاز از سرویس رسمی TSETMC
  * و در صورت عدم دسترسی شبکه سرور به cdn.tsetmc.com، استفاده خودکار از داده واقعی شاخص‌بان (TGJU).
  */
-export async function fetchLiveTsetmcTick(rawSymbol: string): Promise<LiveTickFetchResult> {
+export async function fetchLiveTsetmcTick(
+  rawSymbol: string,
+  _userId?: string
+): Promise<LiveTickFetchResult> {
   const cleanSymbol = normalizePersianText(rawSymbol);
   if (!cleanSymbol) {
     return { error: 'نام نماد خالی است.' };
+  }
+
+  // Primary source: shared BrsApi TSETMC_AllSymbols cache (never calls TSETMC_Symbol)
+  try {
+    const brsTick = await getBrsApiTickForSymbol(rawSymbol);
+    if (brsTick) {
+      return { tick: brsTick };
+    }
+  } catch {
+    // Non-blocking fallback to direct TSETMC / Shakhesban
   }
 
   const canTryTsetmc = Date.now() >= tsetmcBlockedUntilMs;
@@ -337,7 +351,10 @@ export async function fetchLiveTsetmcTick(rawSymbol: string): Promise<LiveTickFe
   return await fetchLiveShakhesbanTick(rawSymbol);
 }
 
-export async function fetchTicksForSymbols(symbols: string[]): Promise<{
+export async function fetchTicksForSymbols(
+  symbols: string[],
+  userId?: string
+): Promise<{
   ticks: Record<string, PaperMarketTick>;
   errors: Record<string, string>;
 }> {
@@ -345,9 +362,32 @@ export async function fetchTicksForSymbols(symbols: string[]): Promise<{
   const ticks: Record<string, PaperMarketTick> = {};
   const errors: Record<string, string> = {};
 
+  if (uniqueSymbols.length === 0) {
+    return { ticks, errors };
+  }
+
+  // First satisfy all symbols in ONE cached TSETMC_AllSymbols lookup
+  const missingSymbols: string[] = [];
+  try {
+    const brsMap = await getBrsApiTicksForSymbols(uniqueSymbols);
+    for (const sym of uniqueSymbols) {
+      const hit = brsMap.get(sym);
+      if (hit) ticks[sym] = hit;
+      else missingSymbols.push(sym);
+    }
+  } catch {
+    missingSymbols.push(...uniqueSymbols);
+  }
+
+  if (missingSymbols.length === 0) {
+    return { ticks, errors };
+  }
+
   const limit = pLimit(3);
-  const results = await Promise.all(uniqueSymbols.map((sym) => limit(() => fetchLiveTsetmcTick(sym))));
-  uniqueSymbols.forEach((sym, i) => {
+  const results = await Promise.all(
+    missingSymbols.map((sym) => limit(() => fetchLiveTsetmcTick(sym, userId)))
+  );
+  missingSymbols.forEach((sym, i) => {
     const res = results[i];
     if (res.tick) {
       ticks[sym] = res.tick;

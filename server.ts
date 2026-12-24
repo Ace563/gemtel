@@ -3,6 +3,7 @@ import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import dotenv from 'dotenv';
 import path from 'path';
 import crypto from 'crypto';
+import { isTransientDbConnectionError } from './src/db/index.ts';
 import {
   acquireSchedulerLock,
   createMessageInFirestore,
@@ -14,7 +15,6 @@ import {
   deleteWebSourceInFirestore,
   deleteYTChannelInFirestore,
   ensureUserProfileDoc,
-  firebaseProjectConfig,
   getSchedulerJobState,
   getUserDefaultWebSourceDismissed,
   getUserStatsSummaryFromFirestore,
@@ -26,8 +26,7 @@ import {
   listYTChannelsFromFirestore,
   listYTVideosFromFirestore,
   releaseSchedulerLock,
-  sanitizeFirestoreId,
-  saveReportAndSignalsToFirestore,
+  saveReportWithOutboxAndSignalsToFirestore,
   setUserDefaultWebSourceDismissed,
   toggleChannelEnabledInFirestore,
   toggleWebSourceInFirestore,
@@ -40,6 +39,11 @@ import {
   upsertChannelInFirestore,
   upsertWebSourceInFirestore,
   upsertYTChannelInFirestore,
+} from './server/pgStore.ts';
+import {
+  firebaseProjectConfig,
+  isFirestoreQuotaError,
+  sanitizeFirestoreId,
   verifyCloudSchedulerRequest,
   verifyFirebaseBearerToken,
   type FirestoreAuthContext,
@@ -58,9 +62,23 @@ import paperRouter, {
   tryAutoExecuteEligibleOrders,
 } from './server/paperRouter.ts';
 import chatRouter from './server/chatRouter.ts';
+import codalRouter from './server/codalRouter.ts';
+import marketSymbolsRouter from './server/marketSymbolsRouter.ts';
+import { executeBrsApiEodRun } from './server/brsApiEodService.ts';
+import createMigrationRouter from './server/migrationRouter.ts';
 import { buildReportMarketComparison } from './server/marketRealityService.ts';
 import { buildHistoricalMemoryPromptBlock } from './server/promptMemory.ts';
-import { recordReportAnalyticsAndStances } from './server/reportAnalyticsHook.ts';
+import { flushPendingOutboxForUser } from './server/reportAnalyticsHook.ts';
+import {
+  SCORING_ALGORITHM_VERSION,
+  assessAssetFreshness,
+  getBourseSessionCalendarStatus,
+  getOutboxConfig,
+  isValidTimestamp,
+  normalizeLeadingSector,
+  validateReturnPct,
+} from './server/phase1Reliability.ts';
+import { serializeAnalyticsPayloadForOutbox } from './server/sqlOutboxWorker.ts';
 import { getTehranTimeRuleStatus } from './server/paperConstants.ts';
 import { fetchTicksForSymbols } from './server/paperMarketFeed.ts';
 import {
@@ -358,7 +376,18 @@ app.use((req: Request, res: Response, next: NextFunction) => {
 
 function sanitizeErrorMessage(err: unknown, fallback = 'خطای داخلی در پردازش درخواست رخ داد.'): string {
   if (!err) return fallback;
-  const raw = err instanceof Error ? err.message : String(err);
+  const errObj = err as { message?: unknown; cause?: { code?: unknown; message?: unknown } };
+  const baseRaw = err instanceof Error ? err.message : String(err);
+  const causeMsg =
+    errObj?.cause && typeof errObj.cause === 'object'
+      ? [
+          typeof errObj.cause.code === 'string' ? errObj.cause.code : '',
+          typeof errObj.cause.message === 'string' ? errObj.cause.message : '',
+        ]
+          .filter(Boolean)
+          .join(': ')
+      : '';
+  const raw = causeMsg && !baseRaw.includes(causeMsg) ? `${baseRaw} (${causeMsg})` : baseRaw;
   const redacted = raw
     .replace(/AIza[0-9A-Za-z\-_]{25,}/g, '[REDACTED_KEY]')
     .replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, '[REDACTED_TOKEN]')
@@ -416,6 +445,7 @@ export function computeContentHash(text: string): string {
 // ---------------- GEMINI RETRY & PROMPT INJECTION DEFENSE ----------------
 
 const DEFAULT_GEMINI_MODEL = process.env.GEMINI_MODEL?.trim() || 'gemini-4-hydrogen';
+const SECONDARY_GEMINI_MODEL = 'gemini-helium';
 const FALLBACK_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 
 function isModelNotFoundError(err: any): boolean {
@@ -470,7 +500,9 @@ async function callGeminiWithRetry(
 
   const client = getGeminiClient();
   const primaryModel = params.model || DEFAULT_GEMINI_MODEL;
-  const modelsToTry = Array.from(new Set([primaryModel, DEFAULT_GEMINI_MODEL, FALLBACK_GEMINI_MODEL]));
+  const modelsToTry = Array.from(
+    new Set([primaryModel, SECONDARY_GEMINI_MODEL, DEFAULT_GEMINI_MODEL, FALLBACK_GEMINI_MODEL])
+  );
   let lastError: any = null;
 
   for (const modelName of modelsToTry) {
@@ -498,11 +530,19 @@ async function callGeminiWithRetry(
         }
         const msg = String(err.message || '');
         const isQuota = msg.includes('429') || msg.includes('Quota') || msg.includes('RESOURCE_EXHAUSTED');
+        const isHighDemand =
+          msg.includes('503') ||
+          msg.toUpperCase().includes('UNAVAILABLE') ||
+          msg.toLowerCase().includes('high demand');
         if (isQuota) {
           break;
         }
         if (attempt < retries) {
-          await new Promise((resolve) => setTimeout(resolve, 400 * (attempt + 1)));
+          const delayMs = isHighDemand ? 1200 * (attempt + 1) : 500 * (attempt + 1);
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
+        } else if (isHighDemand && modelName !== modelsToTry[modelsToTry.length - 1]) {
+          // Move immediately to the next fallback model on sustained 503 overload
+          break;
         }
       } finally {
         clearTimeout(timeoutHandle);
@@ -1343,7 +1383,7 @@ Use clean paragraph breaks between topics, without timestamps, speaker labels un
 
   const response = await callGeminiWithRetry(
     {
-      model: FALLBACK_GEMINI_MODEL,
+      model: SECONDARY_GEMINI_MODEL,
       contents: [videoPart, { text: promptText }],
       config: {
         systemInstruction:
@@ -1416,7 +1456,18 @@ async function transcribeYouTubeVideoWithGemini(
     if (fullText.length < 40) return null;
     return fullText.slice(0, 120000);
   } catch (err: any) {
-    console.warn(`[YouTube Gemini Transcription Fallback Warning] (${cleanVideoId}):`, sanitizeErrorMessage(err));
+    const cleanMsg = sanitizeErrorMessage(err);
+    const isTemporaryOverload =
+      cleanMsg.includes('503') ||
+      cleanMsg.toUpperCase().includes('UNAVAILABLE') ||
+      cleanMsg.toLowerCase().includes('high demand');
+    if (isTemporaryOverload) {
+      console.log(
+        `[YouTube Gemini Transcription] Temporary 503 overload on all fallback models for ${cleanVideoId}; video will remain transcript_unavailable until retry.`
+      );
+    } else {
+      console.warn(`[YouTube Gemini Transcription Fallback Warning] (${cleanVideoId}):`, cleanMsg);
+    }
     return null;
   }
 }
@@ -3320,12 +3371,10 @@ ${
     };
 
     try {
-      report.marketComparison = await buildReportMarketComparison(report);
+      report.marketComparison = await buildReportMarketComparison(report, authCtx.uid);
     } catch (cmpErr) {
       console.warn('[Report Market Comparison Non-Blocking Warning]:', sanitizeErrorMessage(cmpErr));
     }
-
-    await saveReportAndSignalsToFirestore(report, authCtx);
 
     let periodLabel = reportDate;
     try {
@@ -3338,20 +3387,74 @@ ${
       });
     } catch {}
 
-    await recordReportAnalyticsAndStances({
+    const reportTs = new Date(generatedAtIso);
+    const cmp = report.marketComparison;
+    const cmpFetchedAt = cmp && isValidTimestamp(cmp.fetchedAt) ? new Date(cmp.fetchedAt) : null;
+
+    const tedRes = validateReturnPct(cmp?.tedpixChangePct, 'bourse');
+    const eqRes = validateReturnPct(cmp?.equalWeightChangePct, 'bourse');
+    const usdRes = validateReturnPct(cmp?.usdFreeChangePct, 'goldFx');
+    const goldRes = validateReturnPct(cmp?.gold18kChangePct, 'goldFx');
+
+    const cmpTedpix = tedRes.kind === 'valid' ? tedRes.value : null;
+    const cmpEqualWeight = eqRes.kind === 'valid' ? eqRes.value : null;
+    const cmpUsd = usdRes.kind === 'valid' ? usdRes.value : null;
+    const cmpGold = goldRes.kind === 'valid' ? goldRes.value : null;
+
+    const hasRealBourse = cmpTedpix !== null || cmpEqualWeight !== null;
+    const hasRealGoldFx = cmpUsd !== null || cmpGold !== null;
+
+    const bourseSessionStatus = getBourseSessionCalendarStatus(reportTs, {
+      sessionConfirmedByRealData: hasRealBourse,
+    });
+    const bourseDataAt = hasRealBourse ? (cmpFetchedAt ?? reportTs) : null;
+    const goldFxDataAt = hasRealGoldFx ? (cmpFetchedAt ?? reportTs) : null;
+    const bourseFreshness = hasRealBourse
+      ? assessAssetFreshness('bourse', bourseDataAt, reportTs, bourseSessionStatus)
+      : 'UNAVAILABLE';
+    const goldFxFreshness = hasRealGoldFx
+      ? assessAssetFreshness('gold_fx', goldFxDataAt, reportTs)
+      : 'UNAVAILABLE';
+
+    const outboxPayloadJson = serializeAnalyticsPayloadForOutbox({
       userId: authCtx.uid,
       userEmail: authCtx.mode === 'user_token' ? authCtx.email : undefined,
       reportId: report.id,
       periodLabel,
-      reportTimestamp: new Date(generatedAtIso),
+      reportTimestamp: reportTs,
       bourseScore: safeBourseSentiment.score,
       goldFxScore: safeGoldSentiment.score,
       macroRiskScore: safeWarRiskIndex.score,
-      isBourseClosed: Boolean(bourseMarketStatus.isWeekendHoliday),
-      leadingSector: parsed.leadingIndustry?.name ? String(parsed.leadingIndustry.name) : null,
+      isBourseClosed: bourseSessionStatus === 'CLOSED',
+      bourseSessionStatus,
+      bourseDataAt,
+      bourseFreshness,
+      goldFxDataAt,
+      goldFxFreshness,
+      tedpixChangePct: bourseSessionStatus === 'CLOSED' ? null : cmpTedpix,
+      equalWeightChangePct: bourseSessionStatus === 'CLOSED' ? null : cmpEqualWeight,
+      usdFreeChangePct: cmpUsd,
+      gold18kChangePct: cmpGold,
+      actualSource: hasRealBourse || hasRealGoldFx ? 'api' : 'consensus_fallback',
+      dataOrigin: 'AUTOMATIC',
+      algorithmVersion: SCORING_ALGORITHM_VERSION,
+      leadingSector: normalizeLeadingSector(parsed.leadingIndustry?.name),
       memorySummary: String(parsed.executiveSummary || parsed.title).slice(0, 600),
       channelStances: parsedChannelStances,
     });
+
+    await saveReportWithOutboxAndSignalsToFirestore(
+      report,
+      outboxPayloadJson,
+      getOutboxConfig().maxRetries,
+      authCtx
+    );
+
+    try {
+      await flushPendingOutboxForUser(authCtx, { limit: 5 });
+    } catch (outboxErr) {
+      console.warn('[Report SQL Outbox Flush Warning]:', sanitizeErrorMessage(outboxErr));
+    }
 
     try {
       await autoCalibrateUserMarketReality(
@@ -3577,7 +3680,7 @@ async function executeFullPipelineForUser(params: {
         } else if (mustWait1230) {
           paperSummary = `در انتظار عبور از ۱۲:۳۰ تهران (${activeSymbols.length} نماد)`;
         } else {
-          const liveRes = await fetchTicksForSymbols(activeSymbols);
+          const liveRes = await fetchTicksForSymbols(activeSymbols, authCtx.uid);
           const tickMap = new Map<string, Tick>();
           for (const [sym, t] of Object.entries(liveRes.ticks)) {
             tickMap.set(sym, {
@@ -3992,6 +4095,15 @@ app.use('/api/paper', requireFirebaseAuth, paperRouter);
 // Cloud SQL + Gemini Financial Analyst Multi-Turn Chat Routes (Authenticated)
 app.use('/api/chat', requireFirebaseAuth, chatRouter);
 
+// Native Read-Only Codal Official Disclosures & BrsApi.ir Quota Registry Routes (Authenticated)
+app.use('/api/codal', requireFirebaseAuth, codalRouter);
+
+// Phase 3 BrsApi.ir On-Demand Symbol Detail, History & Candlestick Routes (Authenticated, manual-only autoCap=0)
+app.use('/api/market', requireFirebaseAuth, marketSymbolsRouter);
+
+// One-Time Idempotent Firestore -> PostgreSQL Data Migration Routes (Authenticated)
+app.use('/api/migration', createMigrationRouter(requireFirebaseAuth));
+
 // Uploaded Channel Audio Transcription via Gemini Speech (gemini-3.5-transcribe)
 const ALLOWED_AUDIO_MIME_TYPES = new Set([
   'audio/mpeg',
@@ -4167,15 +4279,8 @@ app.get(
   '/api/youtube/channels',
   requireFirebaseAuth,
   asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
-    const [channels, videos] = await Promise.all([
-      listYTChannelsFromFirestore(req.authCtx!),
-      listYTVideosFromFirestore(req.authCtx!),
-    ]);
-    const updated = channels.map((c) => ({
-      ...c,
-      videosCount: videos.filter((v) => v.channelHandle.toLowerCase() === c.handle.toLowerCase()).length,
-    }));
-    return res.status(200).json({ success: true, channels: updated });
+    const channels = await listYTChannelsFromFirestore(req.authCtx!);
+    return res.status(200).json({ success: true, channels });
   })
 );
 
@@ -4804,7 +4909,7 @@ app.post(
     }
 
     try {
-      const marketComparison = await buildReportMarketComparison(targetReport);
+      const marketComparison = await buildReportMarketComparison(targetReport, req.authCtx!.uid);
       const updatedReport: DailyReport = {
         ...targetReport,
         marketComparison,
@@ -5649,24 +5754,70 @@ if (isProduction) {
   });
 } else {
   const { createServer: createViteServer } = await import('vite');
+  const hmrDisabled = process.env.DISABLE_HMR === 'true';
   const vite = await createViteServer({
-    server: { middlewareMode: true },
+    server: {
+      middlewareMode: true,
+      ...(hmrDisabled ? { hmr: false, ws: false } : {}),
+    },
     appType: 'spa',
   });
+  if (hmrDisabled) {
+    app.get('/@vite/client', async (_req: Request, res: Response, next: NextFunction) => {
+      try {
+        const transformed = await vite.transformRequest('/@vite/client');
+        if (!transformed?.code) return next();
+        const patched = transformed.code
+          .replace(
+            'await wsTransport.connect(handlers);',
+            'return;'
+          )
+          .replace(
+            'console.error(`[vite] failed to connect to websocket (${e}). `);',
+            'return;'
+          );
+        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache');
+        return res.send(patched);
+      } catch (err) {
+        return next(err);
+      }
+    });
+  }
   app.use(vite.middlewares);
 }
 
 // Global Express Error Middleware
 app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
-  const status = Number((err as any)?.status || (err as any)?.httpStatus || 500);
+  const quotaExceeded = isFirestoreQuotaError(err);
+  const quotaCircuitOpen = Boolean((err as any)?.isQuotaCircuitOpen);
+  const status = quotaExceeded ? 429 : Number((err as any)?.status || (err as any)?.httpStatus || 500);
   const safeStatus = status >= 400 && status < 600 ? status : 500;
-  console.error(`[Express Error] ${req.method} ${req.originalUrl}:`, sanitizeErrorMessage(err));
+  const cleanMsg = sanitizeErrorMessage(err);
+  if (quotaExceeded) {
+    if (!quotaCircuitOpen) {
+      console.warn(`[Express Quota 429] ${req.method} ${req.originalUrl}: ${cleanMsg}`);
+    }
+  } else {
+    console.error(`[Express Error] ${req.method} ${req.originalUrl}:`, cleanMsg);
+  }
   if (res.headersSent) {
     return;
   }
+  if (quotaExceeded) {
+    const upgradeUrl =
+      typeof (err as any)?.upgradeUrl === 'string' ? (err as any).upgradeUrl : undefined;
+    return res.status(429).json({
+      success: false,
+      code: 'FIRESTORE_QUOTA_EXCEEDED',
+      error:
+        'سهمیه خواندن روزانه Firestore موقتاً به سقف مجاز رسیده است (بازنشانی روزانه در نیمه‌شب به وقت اقیانوس آرام / Midnight Pacific). لطفاً کمی بعد دوباره تلاش کنید.',
+      ...(upgradeUrl ? { upgradeUrl } : {}),
+    });
+  }
   return res.status(safeStatus).json({
     success: false,
-    error: sanitizeErrorMessage(err, 'خطای داخلی در سرور رخ داد.'),
+    error: cleanMsg || 'خطای داخلی در سرور رخ داد.',
   });
 });
 
@@ -5726,7 +5877,11 @@ async function runInternalTehranSchedulerTick(): Promise<void> {
       await touchAutoScheduleLastChecked(cfg.userId).catch(() => {});
     }
   } catch (cronErr) {
-    console.warn('[Tehran AutoScheduler Tick Warning]:', sanitizeErrorMessage(cronErr));
+    if (isTransientDbConnectionError(cronErr)) {
+      console.log('[Tehran AutoScheduler] Database is waking up; will retry on the next tick.');
+    } else {
+      console.warn('[Tehran AutoScheduler Tick Warning]:', sanitizeErrorMessage(cronErr));
+    }
   } finally {
     isTehranCronTickRunning = false;
   }
@@ -5739,9 +5894,35 @@ async function runBackgroundPaperCronTick(): Promise<void> {
   try {
     await runPendingPaperTradingForAllUsers();
   } catch (err) {
-    console.warn('[Paper Trading Cron Warning]:', sanitizeErrorMessage(err));
+    if (isTransientDbConnectionError(err)) {
+      console.log('[Paper Trading Cron] Database is waking up; will retry on the next tick.');
+    } else {
+      console.warn('[Paper Trading Cron Warning]:', sanitizeErrorMessage(err));
+    }
   } finally {
     isPaperCronRunning = false;
+  }
+}
+
+let isBrsApiEodCronRunning = false;
+async function runBrsApiEodCronTick(): Promise<void> {
+  if (isBrsApiEodCronRunning) return;
+  isBrsApiEodCronRunning = true;
+  try {
+    const res = await executeBrsApiEodRun({ triggerSource: 'server_cron' });
+    if (res.runId && !res.alreadyCompleted && !res.locked && res.status !== 'not_due') {
+      console.log(
+        `[BrsApi EOD Cron] runId=${res.runId} status=${res.status} resumed=${Boolean(res.resumed)} processed=${res.processedItems}`
+      );
+    }
+  } catch (err) {
+    if (isTransientDbConnectionError(err)) {
+      console.log('[BrsApi EOD Cron] Database is waking up; will retry on the next tick.');
+    } else {
+      console.warn('[BrsApi EOD Cron Warning]:', sanitizeErrorMessage(err));
+    }
+  } finally {
+    isBrsApiEodCronRunning = false;
   }
 }
 
@@ -5754,8 +5935,12 @@ app.listen(PORT, '0.0.0.0', () => {
   setTimeout(() => {
     void runBackgroundPaperCronTick();
   }, 15000);
+  setTimeout(() => {
+    void runBrsApiEodCronTick();
+  }, 25000);
   setInterval(() => {
     void runInternalTehranSchedulerTick();
+    void runBrsApiEodCronTick();
   }, 60_000);
   setInterval(() => {
     void runBackgroundPaperCronTick();

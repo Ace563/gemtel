@@ -1102,6 +1102,313 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "SqlOutboxItem": {
+      "title": "SqlOutboxItem",
+      "description": "Durable atomic Outbox entry coordinating Firestore report persistence with idempotent PostgreSQL analytics writes.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Deterministic Outbox ID (outbox_<reportId>)."
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner user UID."
+        },
+        "reportId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Paired MarketReport document ID."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["PENDING", "PROCESSING", "SYNCED", "DEAD_LETTER"],
+          "maxLength": 16,
+          "description": "Outbox processing state."
+        },
+        "retryCount": {
+          "type": "integer",
+          "description": "Number of failed delivery attempts so far."
+        },
+        "maxRetries": {
+          "type": "integer",
+          "description": "Maximum allowed retry attempts before DEAD_LETTER."
+        },
+        "nextRetryAtMs": {
+          "type": "integer",
+          "description": "Epoch ms after which the worker may attempt delivery again."
+        },
+        "leaseOwner": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Worker ID currently holding the processing lease."
+        },
+        "leaseUntilMs": {
+          "type": "integer",
+          "description": "Epoch ms when the active lease expires."
+        },
+        "lastErrorCategory": {
+          "type": "string",
+          "enum": ["DB_ERROR", "MARKET_FEED_ERROR", "SCORING_ERROR"],
+          "maxLength": 32,
+          "description": "Categorized type of the last error."
+        },
+        "lastErrorMessage": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Sanitized message of the last error."
+        },
+        "payloadJson": {
+          "type": "string",
+          "maxLength": 60000,
+          "description": "Serialized analytics snapshot payload to write idempotently to PostgreSQL."
+        },
+        "syncedAt": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "ISO timestamp when SQL sync succeeded."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when updated."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "reportId",
+        "status",
+        "retryCount",
+        "maxRetries",
+        "nextRetryAtMs",
+        "leaseUntilMs",
+        "payloadJson",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CodalWatchSymbol": {
+      "title": "CodalWatchSymbol",
+      "description": "Tracked TSE/IFB stock symbol monitored on Codal by the dashboard owner.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Deterministic ASCII symbol ID (sym_<sha256_16>)."
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner user UID."
+        },
+        "symbol": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "Normalized Persian stock symbol (e.g. فملی)."
+        },
+        "companyName": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Optional official company name returned by Codal."
+        },
+        "source": {
+          "type": "string",
+          "enum": ["manual", "auto_channel", "paper_portfolio"],
+          "maxLength": 32,
+          "description": "Origin of adding this symbol to watchlist."
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "Whether Codal sync is active for this symbol."
+        },
+        "lastSyncedAt": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "ISO timestamp of last successful Codal sync."
+        },
+        "lastSyncStatus": {
+          "type": "string",
+          "enum": ["idle", "success", "unavailable", "error"],
+          "maxLength": 24,
+          "description": "Outcome of last sync attempt."
+        },
+        "lastError": {
+          "type": "string",
+          "maxLength": 400,
+          "description": "Optional sanitized error text from last sync."
+        },
+        "lettersCount": {
+          "type": "integer",
+          "description": "Cached count of disclosures stored for this symbol."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when updated."
+        }
+      },
+      "required": ["id", "ownerId", "symbol", "source", "enabled", "lastSyncStatus", "lettersCount", "createdAt", "updatedAt"]
+    },
+    "CodalLetterDoc": {
+      "title": "CodalLetterDoc",
+      "description": "Official read-only Codal disclosure metadata and optional summary linked to a unique TracingNo.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Deterministic letter ID (cdl_<tracingNo>)."
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner user UID."
+        },
+        "tracingNo": {
+          "type": "integer",
+          "description": "Official Codal TracingNo unique identifier."
+        },
+        "symbol": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "Normalized stock ticker symbol."
+        },
+        "companyName": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Official publisher company name."
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Official disclosure title."
+        },
+        "letterCode": {
+          "type": "string",
+          "maxLength": 24,
+          "description": "Normalized Codal form code (e.g. ن-۳۰, ن-۲۰)."
+        },
+        "category": {
+          "type": "string",
+          "enum": ["material_disclosure", "monthly_activity", "financial_statement", "assembly_capital"],
+          "maxLength": 32,
+          "description": "Normalized Codal category."
+        },
+        "disclosureGroup": {
+          "type": "string",
+          "enum": ["A", "B"],
+          "maxLength": 4,
+          "description": "Material disclosure group A or B if applicable."
+        },
+        "publishedAtJalali": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Jalali publish date-time string from Codal."
+        },
+        "publishedAtIso": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Best-effort ISO timestamp when available."
+        },
+        "isAudited": {
+          "type": "boolean",
+          "description": "Whether the disclosure indicates audited status."
+        },
+        "hasPdf": {
+          "type": "boolean",
+          "description": "Whether PDF attachment link exists."
+        },
+        "hasExcel": {
+          "type": "boolean",
+          "description": "Whether Excel attachment link exists."
+        },
+        "codalUrl": {
+          "type": "string",
+          "maxLength": 512,
+          "description": "Allowlisted https://codal.ir letter URL."
+        },
+        "pdfUrl": {
+          "type": "string",
+          "maxLength": 512,
+          "description": "Optional allowlisted PDF URL."
+        },
+        "excelUrl": {
+          "type": "string",
+          "maxLength": 512,
+          "description": "Optional allowlisted Excel URL."
+        },
+        "dataOrigin": {
+          "type": "string",
+          "enum": ["AUTOMATIC", "MANUAL_CALIBRATION"],
+          "maxLength": 24,
+          "description": "Origin of record."
+        },
+        "freshness": {
+          "type": "string",
+          "enum": ["ACTIVE", "STALE", "UNAVAILABLE"],
+          "maxLength": 16,
+          "description": "Freshness classification."
+        },
+        "fetchedAt": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "ISO timestamp when fetched from Codal."
+        },
+        "aiSummary": {
+          "type": "string",
+          "maxLength": 3500,
+          "description": "Optional Gemini comparative analysis against recent channel claims."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when updated."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "tracingNo",
+        "symbol",
+        "title",
+        "category",
+        "isAudited",
+        "hasPdf",
+        "hasExcel",
+        "codalUrl",
+        "dataOrigin",
+        "freshness",
+        "fetchedAt",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -1144,6 +1451,18 @@
     "/users/{userId}/web_articles/{articleId}": {
       "schema": { "$ref": "#/entities/WebArticle" },
       "description": "Extracted website articles and Gemini analyses belonging to the user."
+    },
+    "/users/{userId}/sql_outbox/{outboxId}": {
+      "schema": { "$ref": "#/entities/SqlOutboxItem" },
+      "description": "Atomic Firestore-to-PostgreSQL Outbox queue entries for durable report analytics syncing."
+    },
+    "/users/{userId}/codal_watchlist/{symbolId}": {
+      "schema": { "$ref": "#/entities/CodalWatchSymbol" },
+      "description": "Stock symbols tracked on Codal by the user."
+    },
+    "/users/{userId}/codal_letters/{letterId}": {
+      "schema": { "$ref": "#/entities/CodalLetterDoc" },
+      "description": "Cached official Codal disclosures keyed by TracingNo."
     }
   }
 }

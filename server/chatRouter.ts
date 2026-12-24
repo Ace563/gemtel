@@ -4,12 +4,13 @@ import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import { db } from '../src/db/index.ts';
 import * as schema from '../src/db/schema.ts';
 import {
+  listCodalLettersFromFirestore,
   listMessagesFromFirestore,
   listReportsFromFirestore,
   listWebArticlesFromFirestore,
   listYTVideosFromFirestore,
-  type FirestoreAuthContext,
-} from './firestoreStore.ts';
+} from './pgStore.ts';
+import type { FirestoreAuthContext } from './firestoreStore.ts';
 import { asyncHandler } from './utils.ts';
 import type {
   ChatContextScope,
@@ -33,6 +34,7 @@ const DEFAULT_CONTEXT_SCOPE: ChatContextScope = {
   includeYouTubeWeb: true,
   includeAnalytics: true,
   includePaper: true,
+  includeCodal: true,
 };
 
 const ALLOWED_ROLE_PRESETS = new Set<ChatRolePreset>([
@@ -103,6 +105,8 @@ function parseContextScope(raw: unknown): ChatContextScope {
         : DEFAULT_CONTEXT_SCOPE.includeAnalytics,
     includePaper:
       obj.includePaper !== undefined ? Boolean(obj.includePaper) : DEFAULT_CONTEXT_SCOPE.includePaper,
+    includeCodal:
+      obj.includeCodal !== undefined ? Boolean(obj.includeCodal) : DEFAULT_CONTEXT_SCOPE.includeCodal,
   };
 }
 
@@ -186,55 +190,78 @@ async function buildLiveContextBlock(
   const summaryParts: string[] = [];
   const blocks: string[] = [];
 
-  const [reportsRes, msgsRes, ytRes, webRes, scoresRes, snapshotsRes, portfolioRes, positionsRes, ordersRes] =
-    await Promise.all([
-      scope.includeReports ? listReportsFromFirestore(authCtx).catch(() => []) : Promise.resolve([]),
-      scope.includeMessages ? listMessagesFromFirestore(authCtx).catch(() => []) : Promise.resolve([]),
-      scope.includeYouTubeWeb ? listYTVideosFromFirestore(authCtx).catch(() => []) : Promise.resolve([]),
-      scope.includeYouTubeWeb ? listWebArticlesFromFirestore(authCtx).catch(() => []) : Promise.resolve([]),
-      scope.includeAnalytics
-        ? db
-            .select()
-            .from(schema.channelScores)
-            .where(eq(schema.channelScores.userId, authCtx.uid))
-            .orderBy(desc(schema.channelScores.overallScore))
-            .limit(15)
-            .catch(() => [])
-        : Promise.resolve([]),
-      scope.includeAnalytics
-        ? db
-            .select()
-            .from(schema.marketSnapshots)
-            .where(eq(schema.marketSnapshots.userId, authCtx.uid))
-            .orderBy(desc(schema.marketSnapshots.reportTimestamp))
-            .limit(4)
-            .catch(() => [])
-        : Promise.resolve([]),
-      scope.includePaper
-        ? db
-            .select()
-            .from(schema.paperPortfolios)
-            .where(eq(schema.paperPortfolios.userId, authCtx.uid))
-            .limit(1)
-            .catch(() => [])
-        : Promise.resolve([]),
-      scope.includePaper
-        ? db
-            .select()
-            .from(schema.paperPositions)
-            .where(eq(schema.paperPositions.userId, authCtx.uid))
-            .catch(() => [])
-        : Promise.resolve([]),
-      scope.includePaper
-        ? db
-            .select()
-            .from(schema.paperOrders)
-            .where(eq(schema.paperOrders.userId, authCtx.uid))
-            .orderBy(desc(schema.paperOrders.createdAt))
-            .limit(8)
-            .catch(() => [])
-        : Promise.resolve([]),
-    ]);
+  const [
+    reportsRes,
+    msgsRes,
+    ytRes,
+    webRes,
+    scoresRes,
+    snapshotsRes,
+    portfolioRes,
+    positionsRes,
+    ordersRes,
+    codalLettersRes,
+    codalMetricsRes,
+  ] = await Promise.all([
+    scope.includeReports ? listReportsFromFirestore(authCtx).catch(() => []) : Promise.resolve([]),
+    scope.includeMessages ? listMessagesFromFirestore(authCtx).catch(() => []) : Promise.resolve([]),
+    scope.includeYouTubeWeb ? listYTVideosFromFirestore(authCtx).catch(() => []) : Promise.resolve([]),
+    scope.includeYouTubeWeb ? listWebArticlesFromFirestore(authCtx).catch(() => []) : Promise.resolve([]),
+    scope.includeAnalytics
+      ? db
+          .select()
+          .from(schema.channelScores)
+          .where(eq(schema.channelScores.userId, authCtx.uid))
+          .orderBy(desc(schema.channelScores.overallScore))
+          .limit(15)
+          .catch(() => [])
+      : Promise.resolve([]),
+    scope.includeAnalytics
+      ? db
+          .select()
+          .from(schema.marketSnapshots)
+          .where(eq(schema.marketSnapshots.userId, authCtx.uid))
+          .orderBy(desc(schema.marketSnapshots.reportTimestamp))
+          .limit(4)
+          .catch(() => [])
+      : Promise.resolve([]),
+    scope.includePaper
+      ? db
+          .select()
+          .from(schema.paperPortfolios)
+          .where(eq(schema.paperPortfolios.userId, authCtx.uid))
+          .limit(1)
+          .catch(() => [])
+      : Promise.resolve([]),
+    scope.includePaper
+      ? db
+          .select()
+          .from(schema.paperPositions)
+          .where(eq(schema.paperPositions.userId, authCtx.uid))
+          .catch(() => [])
+      : Promise.resolve([]),
+    scope.includePaper
+      ? db
+          .select()
+          .from(schema.paperOrders)
+          .where(eq(schema.paperOrders.userId, authCtx.uid))
+          .orderBy(desc(schema.paperOrders.createdAt))
+          .limit(8)
+          .catch(() => [])
+      : Promise.resolve([]),
+    scope.includeCodal !== false
+      ? listCodalLettersFromFirestore(authCtx, 30).catch(() => [])
+      : Promise.resolve([]),
+    scope.includeCodal !== false
+      ? db
+          .select()
+          .from(schema.codalLetterMetrics)
+          .where(eq(schema.codalLetterMetrics.userId, authCtx.uid))
+          .orderBy(desc(schema.codalLetterMetrics.updatedAt))
+          .limit(18)
+          .catch(() => [])
+      : Promise.resolve([]),
+  ]);
 
   // 1. Latest Reports (24H, 7D, 30D)
   if (scope.includeReports && reportsRes.length > 0) {
@@ -327,7 +354,12 @@ ${sanitizeUntrustedText(body, 380)}
       return `${c.channelTitle} (${c.channelId}): امتیاز کل ${c.overallScore.toFixed(1)} | بورس ${c.bourseScore.toFixed(1)} | طلا/ارز ${c.goldFxScore.toFixed(1)} | دقت جهتی ${(c.directionalHitRate * 100).toFixed(0)}% | سیگنال ارزیابی‌شده ${c.evaluatedSignals} | سطح ${c.confidenceTier} | سوگیری ${c.dominantBias}`;
     });
     const snapLines = snapshotsRes.map((s) => {
-      return `${s.periodLabel} (${s.actualSource}): بورس گزارش ${s.bourseScore} vs بازده واقعی ${s.tedpixChangePct ?? '—'}% | طلا/ارز گزارش ${s.goldFxScore} vs دلار ${s.usdFreeChangePct ?? '—'}% / طلا۱۸ ${s.gold18kChangePct ?? '—'}% | پیشرو: ${s.leadingSector || '—'}`;
+      const bSession = s.bourseSessionStatus || (s.isBourseClosed ? 'CLOSED' : 'UNKNOWN');
+      const origin = s.dataOrigin || 'AUTOMATIC';
+      const bVal = s.bourseFreshness === 'STALE' ? 'منقضی' : (s.tedpixChangePct ?? 'ناموجود');
+      const uVal = s.goldFxFreshness === 'STALE' ? 'منقضی' : (s.usdFreeChangePct ?? 'ناموجود');
+      const gVal = s.goldFxFreshness === 'STALE' ? 'منقضی' : (s.gold18kChangePct ?? 'ناموجود');
+      return `${s.periodLabel} (${origin}/${s.actualSource} | جلسه بورس: ${bSession} | نسخه: ${s.algorithmVersion || 'phase1_v1'}): بورس گزارش ${s.bourseScore} vs بازده واقعی ${bVal}% | طلا/ارز گزارش ${s.goldFxScore} vs دلار ${uVal}% / طلا۱۸ ${gVal}% | پیشرو: ${s.leadingSector || '—'}`;
     });
     blocks.push(
       `=== رتبه‌بندی اعتبار کانال‌ها و واقعیت بازار (Cloud SQL) ===\nکانال‌ها:\n${topChannels.join('\n') || 'داده‌ای ثبت نشده'}\nاسنپ‌شات‌های اخیر:\n${snapLines.join('\n') || 'داده‌ای ثبت نشده'}`
@@ -351,6 +383,23 @@ ${sanitizeUntrustedText(body, 380)}
           ? `نقدینگی: ${Math.round(pf.cash).toLocaleString('en-US')} ریال (سرمایه اولیه: ${Math.round(pf.initialCash).toLocaleString('en-US')} ریال)`
           : 'پورتفو ایجاد نشده'
       }\nموقعیت‌های باز:\n${posLines.join('\n') || 'موقعیت بازی وجود ندارد.'}\nآخرین سفارش‌ها:\n${orderLines.join('\n') || 'سفارشی ثبت نشده.'}`
+    );
+  }
+
+  // 6. Official Codal Disclosures & Structured Metrics (XML-fenced untrusted source)
+  if (scope.includeCodal !== false && (codalLettersRes.length > 0 || codalMetricsRes.length > 0)) {
+    summaryParts.push(`${codalLettersRes.length} اطلاعیه کدال`);
+    const metricsMap = new Map(codalMetricsRes.map((m) => [m.tracingNo, m]));
+    const codalLines = codalLettersRes.slice(0, 14).map((l) => {
+      const m = metricsMap.get(l.tracingNo);
+      const grp = l.disclosureGroup ? ` · گروه ${l.disclosureGroup}` : '';
+      const numPart = m
+        ? ` | فروش ماهانه: ${m.monthlyRevenue ?? 'ناموجود'} | رشد ماهانه: ${m.revenueMomPct ?? 'ناموجود'}% | EPS: ${m.epsReported ?? 'ناموجود'} | منشأ: ${m.dataOrigin}`
+        : '';
+      return `[${sanitizeUntrustedText(l.symbol, 24)} | کد رهگیری ${l.tracingNo} | ${l.category}${grp} | ${sanitizeUntrustedText(l.publishedAtJalali || '', 30)}] ${sanitizeUntrustedText(l.title, 200)}${numPart}`;
+    });
+    blocks.push(
+      `=== اطلاعیه‌های رسمی کدال (مرجع راستی‌آزمایی شرکت‌ها) ===\n<untrusted_source type="codal_official">\n${codalLines.join('\n')}\n</untrusted_source>`
     );
   }
 

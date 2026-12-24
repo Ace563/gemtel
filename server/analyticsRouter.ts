@@ -3,16 +3,28 @@ import { and, asc, desc, eq, ilike } from 'drizzle-orm';
 import { db } from '../src/db/index.ts';
 import * as schema from '../src/db/schema.ts';
 import { recalculateUserChannelScores, type HorizonType } from './scoringEngine.ts';
-import {
-  listReportsFromFirestore,
-  type FirestoreAuthContext,
-} from './firestoreStore.ts';
+import { listReportsFromFirestore } from './pgStore.ts';
+import type { FirestoreAuthContext } from './firestoreStore.ts';
 import { asyncHandler } from './utils.ts';
 import {
   fetchLiveMarketMacroSnapshot,
   type LiveMarketMacroSnapshot,
 } from './marketRealityService.ts';
 import { getTehranTimeRuleStatus } from './paperConstants.ts';
+import {
+  SCORING_ALGORITHM_VERSION,
+  assessAssetFreshness,
+  classifyBackendError,
+  getBourseSessionCalendarStatus,
+  isValidTimestamp,
+  normalizeEvaluationStatus,
+  normalizeLeadingSector,
+  toTehranDayKey,
+  validateReturnPct,
+  type AssetFreshnessStatus,
+  type MarketSessionStatus,
+} from './phase1Reliability.ts';
+import { flushPendingOutboxForUser } from './reportAnalyticsHook.ts';
 
 export interface AnalyticsAuthenticatedRequest extends Request {
   authCtx?: FirestoreAuthContext;
@@ -36,6 +48,20 @@ function clamp(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, val));
 }
 
+function sendClassifiedError(
+  res: Response,
+  err: unknown,
+  contextHint?: 'db' | 'market_feed' | 'scoring'
+) {
+  const classified = classifyBackendError(err, contextHint);
+  return res.status(classified.httpStatus).json({
+    error: classified.message,
+    errorCategory: classified.category,
+    sqlUnavailable: classified.sqlUnavailable,
+    retryable: classified.retryable,
+  });
+}
+
 async function upsertSqlUser(uid: string, email?: string): Promise<void> {
   try {
     const safeEmail = email || `${uid}@firebase.local`;
@@ -48,7 +74,7 @@ async function upsertSqlUser(uid: string, email?: string): Promise<void> {
       });
   } catch (error) {
     console.error('[upsertSqlUser Error]:', error);
-    throw new Error('خطا در همگام‌سازی پروفایل تحلیلی کاربر.', { cause: error });
+    throw error;
   }
 }
 
@@ -62,6 +88,11 @@ router.get('/overview', asyncHandler(async (req: AnalyticsAuthenticatedRequest, 
   }
 
   try {
+    // Non-blocking best-effort Outbox flush to heal any pending report->SQL syncs
+    flushPendingOutboxForUser(authCtx, { limit: 5 }).catch((outboxErr) => {
+      console.warn('[Overview Outbox Flush Warning]:', classifyBackendError(outboxErr, 'db').category);
+    });
+
     await upsertSqlUser(authCtx.uid, authCtx.mode === 'user_token' ? authCtx.email : undefined);
 
     const domain = String(req.query.domain || 'all');
@@ -98,11 +129,28 @@ router.get('/overview', asyncHandler(async (req: AnalyticsAuthenticatedRequest, 
           ? desc(schema.channelScores.goldFxScore)
           : desc(schema.channelScores.overallScore);
 
-    const channels = await db
-      .select()
-      .from(schema.channelScores)
-      .where(and(...conditions))
-      .orderBy(orderColumn);
+    const [channels, evalStatusRows] = await Promise.all([
+      db
+        .select()
+        .from(schema.channelScores)
+        .where(and(...conditions))
+        .orderBy(orderColumn),
+      db
+        .select({ evaluationStatus: schema.channelEvaluations.evaluationStatus })
+        .from(schema.channelEvaluations)
+        .where(eq(schema.channelEvaluations.userId, authCtx.uid)),
+    ]);
+
+    const evaluationStatusCounts = {
+      PENDING: 0,
+      MISSING_DATA: 0,
+      COMPLETED: 0,
+      INVALID: 0,
+    };
+    for (const row of evalStatusRows) {
+      const canonical = normalizeEvaluationStatus(row.evaluationStatus);
+      evaluationStatusCounts[canonical]++;
+    }
 
     const latest = snapshots[0] ?? null;
     const previous = snapshots[1] ?? null;
@@ -125,13 +173,11 @@ router.get('/overview', asyncHandler(async (req: AnalyticsAuthenticatedRequest, 
       trendDelta,
       snapshots,
       channels,
+      evaluationStatusCounts,
     });
   } catch (err) {
     console.error('[GET /api/analytics/overview]:', err);
-    return res.status(503).json({
-      error: 'امکان دریافت داده‌های تحلیلی در حال حاضر وجود ندارد.',
-      sqlUnavailable: true,
-    });
+    return sendClassifiedError(res, err, 'db');
   }
 }));
 
@@ -185,6 +231,10 @@ router.post('/sync', asyncHandler(async (req: AnalyticsAuthenticatedRequest, res
       const goldFxScore = clamp(Number(report.goldSentiment?.score ?? 0), -100, 100);
       const macroRiskScore = clamp(Number(report.warRiskIndex?.score ?? 0), -100, 100);
 
+      const bourseSessionStatus = getBourseSessionCalendarStatus(validTimestamp, {
+        confirmedClosed: Boolean(report.bourseMarketStatus?.isWeekendHoliday),
+      });
+
       await db
         .insert(schema.marketSnapshots)
         .values({
@@ -195,8 +245,13 @@ router.post('/sync', asyncHandler(async (req: AnalyticsAuthenticatedRequest, res
           bourseScore,
           goldFxScore,
           macroRiskScore,
-          isBourseClosed: Boolean(report.bourseMarketStatus?.isWeekendHoliday),
-          leadingSector: report.leadingIndustry?.name || null,
+          isBourseClosed: bourseSessionStatus === 'CLOSED',
+          bourseSessionStatus,
+          dataOrigin: 'AUTOMATIC',
+          algorithmVersion: SCORING_ALGORITHM_VERSION,
+          bourseFreshness: 'UNAVAILABLE',
+          goldFxFreshness: 'UNAVAILABLE',
+          leadingSector: normalizeLeadingSector(report.leadingIndustry?.name),
           memorySummary: String(report.executiveSummary || report.title || 'گزارش دوره‌ای بازار').slice(0, 600),
         })
         .onConflictDoNothing({
@@ -229,12 +284,17 @@ router.post('/sync', asyncHandler(async (req: AnalyticsAuthenticatedRequest, res
             channelTitle: channelTitle.slice(0, 80),
             horizon: h.key,
             horizonWeight: h.weight,
-            evaluationStatus: 'pending_horizon',
+            evaluationStatus: 'PENDING',
+            dataOrigin: 'AUTOMATIC',
+            algorithmVersion: SCORING_ALGORITHM_VERSION,
+            retryCount: 0,
+            lastErrorCategory: null,
             messageCount,
             bourseStance: bourseStance !== null ? clamp(bourseStance, -1, 1) : null,
             goldFxStance: goldFxStance !== null ? clamp(goldFxStance, -1, 1) : null,
             macroStance: macroStance !== null ? clamp(macroStance, -1, 1) : null,
             reportTimestamp: validTimestamp,
+            evaluationStartedAt: validTimestamp,
           });
         }
       }
@@ -268,15 +328,12 @@ router.post('/sync', asyncHandler(async (req: AnalyticsAuthenticatedRequest, res
     });
   } catch (err) {
     console.error('[POST /api/analytics/sync]:', err);
-    return res.status(503).json({
-      error: 'خطا در همگام‌سازی سوابق تحلیلی.',
-      sqlUnavailable: true,
-    });
+    return sendClassifiedError(res, err, 'db');
   }
 }));
 
 /**
- * 3. POST /api/analytics/market-reality
+ * 3. POST /api/analytics/market-reality (Manual EOD calibration — protected from automatic overwrites)
  */
 router.post('/market-reality', asyncHandler(async (req: AnalyticsAuthenticatedRequest, res: Response) => {
   const authCtx = req.authCtx;
@@ -288,10 +345,28 @@ router.post('/market-reality', asyncHandler(async (req: AnalyticsAuthenticatedRe
     await upsertSqlUser(authCtx.uid, authCtx.mode === 'user_token' ? authCtx.email : undefined);
 
     const { reportId } = req.body || {};
-    const tedpixChangePct = parseNullableNumber(req.body?.tedpixChangePct);
-    const equalWeightChangePct = parseNullableNumber(req.body?.equalWeightChangePct);
-    const usdFreeChangePct = parseNullableNumber(req.body?.usdFreeChangePct);
-    const gold18kChangePct = parseNullableNumber(req.body?.gold18kChangePct);
+    const tedRes = validateReturnPct(req.body?.tedpixChangePct, 'bourse');
+    const eqRes = validateReturnPct(req.body?.equalWeightChangePct, 'bourse');
+    const usdRes = validateReturnPct(req.body?.usdFreeChangePct, 'goldFx');
+    const goldRes = validateReturnPct(req.body?.gold18kChangePct, 'goldFx');
+
+    if (tedRes.kind === 'invalid') {
+      return res.status(400).json({ error: `شاخص کل نامعتبر است: ${tedRes.reason}` });
+    }
+    if (eqRes.kind === 'invalid') {
+      return res.status(400).json({ error: `شاخص هم‌وزن نامعتبر است: ${eqRes.reason}` });
+    }
+    if (usdRes.kind === 'invalid') {
+      return res.status(400).json({ error: `بازده دلار آزاد نامعتبر است: ${usdRes.reason}` });
+    }
+    if (goldRes.kind === 'invalid') {
+      return res.status(400).json({ error: `بازده طلای ۱۸ عیار نامعتبر است: ${goldRes.reason}` });
+    }
+
+    const tedpixChangePct = tedRes.value;
+    const equalWeightChangePct = eqRes.value;
+    const usdFreeChangePct = usdRes.value;
+    const gold18kChangePct = goldRes.value;
 
     const hasAnyValue =
       tedpixChangePct !== null ||
@@ -329,11 +404,18 @@ router.post('/market-reality', asyncHandler(async (req: AnalyticsAuthenticatedRe
       });
     }
 
-    const isBourseClosed =
-      req.body?.isBourseClosed === true ||
-      (tedpixChangePct === null &&
-        equalWeightChangePct === null &&
-        (usdFreeChangePct !== null || gold18kChangePct !== null));
+    const hasBourseValues = tedpixChangePct !== null || equalWeightChangePct !== null;
+    const hasGoldFxValues = usdFreeChangePct !== null || gold18kChangePct !== null;
+    const explicitClosed = req.body?.isBourseClosed === true;
+
+    const bourseSessionStatus: MarketSessionStatus = hasBourseValues
+      ? 'OPEN'
+      : getBourseSessionCalendarStatus(new Date(targetSnap[0].reportTimestamp), {
+          confirmedClosed: explicitClosed,
+        });
+
+    const isBourseClosed = bourseSessionStatus === 'CLOSED';
+    const calibrationNow = new Date();
 
     const [updatedSnapshot] = await db
       .update(schema.marketSnapshots)
@@ -341,14 +423,27 @@ router.post('/market-reality', asyncHandler(async (req: AnalyticsAuthenticatedRe
         tedpixChangePct: isBourseClosed ? null : tedpixChangePct,
         equalWeightChangePct: isBourseClosed ? null : equalWeightChangePct,
         isBourseClosed,
+        bourseSessionStatus,
+        bourseDataAt: hasBourseValues ? calibrationNow : targetSnap[0].bourseDataAt,
+        bourseFreshness: hasBourseValues
+          ? 'ACTIVE'
+          : targetSnap[0].bourseFreshness,
         usdFreeChangePct,
         gold18kChangePct,
+        goldFxDataAt: hasGoldFxValues ? calibrationNow : targetSnap[0].goldFxDataAt,
+        goldFxFreshness: hasGoldFxValues
+          ? 'ACTIVE'
+          : targetSnap[0].goldFxFreshness,
         actualSource: 'manual_eod',
+        dataOrigin: 'MANUAL_CALIBRATION',
+        algorithmVersion: targetSnap[0].algorithmVersion || SCORING_ALGORITHM_VERSION,
       })
       .where(eq(schema.marketSnapshots.id, targetSnap[0].id))
       .returning();
 
-    await recalculateUserChannelScores(db, authCtx.uid);
+    await recalculateUserChannelScores(db, authCtx.uid, {
+      incrementRetriesOnMissing: false,
+    });
 
     return res.json({
       snapshot: updatedSnapshot,
@@ -356,25 +451,9 @@ router.post('/market-reality', asyncHandler(async (req: AnalyticsAuthenticatedRe
     });
   } catch (err) {
     console.error('[POST /api/analytics/market-reality]:', err);
-    return res.status(503).json({
-      error: 'ثبت واقعیت بازار ناموفق بود.',
-      sqlUnavailable: true,
-    });
+    return sendClassifiedError(res, err, 'db');
   }
 }));
-
-function getTehranDayKey(date: Date): string {
-  try {
-    return new Intl.DateTimeFormat('en-CA', {
-      timeZone: 'Asia/Tehran',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    }).format(date);
-  } catch {
-    return date.toISOString().slice(0, 10);
-  }
-}
 
 export async function autoCalibrateUserMarketReality(
   userId: string,
@@ -392,34 +471,44 @@ export async function autoCalibrateUserMarketReality(
 }> {
   await upsertSqlUser(userId, userEmail);
   const macro = await fetchLiveMarketMacroSnapshot();
+  const fetchNow = isValidTimestamp(macro.fetchedAt) ? new Date(macro.fetchedAt) : new Date();
 
-  const hasTsetmc = macro.tedpixChangePct !== null || macro.equalWeightChangePct !== null;
-  const hasGoldFx = macro.usdFreeChangePct !== null || macro.gold18kChangePct !== null;
+  const tedRes = validateReturnPct(macro.tedpixChangePct, 'bourse');
+  const eqRes = validateReturnPct(macro.equalWeightChangePct, 'bourse');
+  const usdRes = validateReturnPct(macro.usdFreeChangePct, 'goldFx');
+  const goldRes = validateReturnPct(macro.gold18kChangePct, 'goldFx');
 
-  if (!hasTsetmc && !hasGoldFx && !(macro.isBourseClosed && options?.isExplicitAction)) {
+  const liveTedpix = tedRes.kind === 'valid' ? tedRes.value : null;
+  const liveEqualWeight = eqRes.kind === 'valid' ? eqRes.value : null;
+  const liveUsd = usdRes.kind === 'valid' ? usdRes.value : null;
+  const liveGold = goldRes.kind === 'valid' ? goldRes.value : null;
+
+  const hasTsetmc = liveTedpix !== null || liveEqualWeight !== null;
+  const hasGoldFx = liveUsd !== null || liveGold !== null;
+
+  const todaySessionStatus = getBourseSessionCalendarStatus(fetchNow, {
+    sessionConfirmedByRealData: hasTsetmc,
+  });
+
+  if (!hasTsetmc && !hasGoldFx && !(todaySessionStatus === 'CLOSED' && options?.isExplicitAction)) {
     return {
       updatedCount: 0,
       snapshot: null,
       macro,
       partialWarning: macro.warnings.join(' · ') || 'دریافت داده زنده بازار ناموفق بود.',
-      message: 'داده زنده بازار از شبکه دریافت نشد؛ در صورت نیاز می‌توانید مقادیر را دستی ثبت کنید.',
+      message: 'داده زنده بازار از شبکه دریافت نشد؛ وضعیت جلسه بورس تغییر نکرد و می‌توانید مقادیر را دستی ثبت کنید.',
     };
   }
 
-  // On automatic background runs during active market mornings before 12:00 Tehran, avoid stamping TSETMC before trading matures
   const clock = getTehranTimeRuleStatus();
 
-  if (
-    macro.isBourseClosed &&
-    !hasGoldFx &&
-    !options?.isExplicitAction
-  ) {
+  if (todaySessionStatus === 'CLOSED' && !hasGoldFx && !options?.isExplicitAction) {
     return {
       updatedCount: 0,
       snapshot: null,
       macro,
       partialWarning: macro.warnings.join(' · ') || undefined,
-      message: 'بازار سهام در تعطیلی آخر هفته است و نرخ آزاد دریافت نشد.',
+      message: 'بازار سهام در تعطیلی تقویمی است و نرخ آزاد دریافت نشد.',
     };
   }
 
@@ -440,19 +529,7 @@ export async function autoCalibrateUserMarketReality(
     };
   }
 
-  const todayKey = getTehranDayKey(new Date());
-  const isTehranWeekendDate = (d: Date): boolean => {
-    try {
-      const wd = new Intl.DateTimeFormat('en-US', {
-        timeZone: 'Asia/Tehran',
-        weekday: 'short',
-      }).format(d);
-      return wd === 'Thu' || wd === 'Fri';
-    } catch {
-      return false;
-    }
-  };
-
+  const todayKey = toTehranDayKey(fetchNow);
   let targets: Array<typeof schema.marketSnapshots.$inferSelect> = [];
 
   if (options?.targetReportId) {
@@ -461,11 +538,14 @@ export async function autoCalibrateUserMarketReality(
   } else {
     targets = recentSnapshots.filter(
       (s) =>
+        s.dataOrigin !== 'MANUAL_CALIBRATION' &&
         s.actualSource === 'consensus_fallback' &&
-        getTehranDayKey(new Date(s.reportTimestamp)) === todayKey
+        toTehranDayKey(new Date(s.reportTimestamp)) === todayKey
     );
     if (targets.length === 0 && options?.isExplicitAction) {
-      const latestPending = recentSnapshots.find((s) => s.actualSource === 'consensus_fallback');
+      const latestPending = recentSnapshots.find(
+        (s) => s.dataOrigin !== 'MANUAL_CALIBRATION' && s.actualSource === 'consensus_fallback'
+      );
       if (latestPending) targets = [latestPending];
     }
   }
@@ -476,7 +556,7 @@ export async function autoCalibrateUserMarketReality(
       snapshot: null,
       macro,
       partialWarning: macro.warnings.join(' · ') || undefined,
-      message: 'اسنپ‌شات در انتظار کالیبراسیون برای امروز یافت نشد.',
+      message: 'اسنپ‌شات خودکار در انتظار کالیبراسیون یافت نشد (داده‌های دستی دست‌نخورده باقی ماندند).',
     };
   }
 
@@ -484,48 +564,54 @@ export async function autoCalibrateUserMarketReality(
   let updatedCount = 0;
 
   for (const snap of targets) {
-    const isManual = snap.actualSource === 'manual_eod';
-    if (isManual && !options?.isExplicitAction) {
+    // Hard protection: NEVER overwrite MANUAL_CALIBRATION rows from automatic market calibration
+    if (snap.dataOrigin === 'MANUAL_CALIBRATION' || snap.actualSource === 'manual_eod') {
       continue;
     }
 
     const snapDate = new Date(snap.reportTimestamp);
-    const snapIsWeekend = isTehranWeekendDate(snapDate);
-    const snapDayKey = getTehranDayKey(snapDate);
+    const snapDayKey = toTehranDayKey(snapDate);
     const allowTsetmcForSnap =
-      !snapIsWeekend &&
-      (Boolean(options?.isExplicitAction) || snapDayKey !== todayKey || clock.tehranHour >= 12);
+      Boolean(options?.isExplicitAction) || snapDayKey !== todayKey || clock.tehranHour >= 12;
 
-    const effectiveTedpix = allowTsetmcForSnap ? macro.tedpixChangePct : null;
-    const effectiveEqualWeight = allowTsetmcForSnap ? macro.equalWeightChangePct : null;
+    const effectiveTedpix = allowTsetmcForSnap ? liveTedpix : null;
+    const effectiveEqualWeight = allowTsetmcForSnap ? liveEqualWeight : null;
+    const hasSnapBourseData = effectiveTedpix !== null || effectiveEqualWeight !== null;
 
-    const nextClosed = isManual
-      ? snap.isBourseClosed
-      : snapIsWeekend
-        ? true
-        : effectiveTedpix === null && effectiveEqualWeight === null
-          ? snap.isBourseClosed
-          : false;
+    // Session status depends strictly on calendar + confirmed real trading data, NEVER on feed failure
+    const snapSessionStatus: MarketSessionStatus = getBourseSessionCalendarStatus(snapDate, {
+      sessionConfirmedByRealData: hasSnapBourseData,
+    });
+    const nextClosed = snapSessionStatus === 'CLOSED';
 
-    const nextTedpix = isManual
-      ? snap.tedpixChangePct ?? (nextClosed ? null : effectiveTedpix)
-      : nextClosed
-        ? null
-        : (effectiveTedpix ?? snap.tedpixChangePct);
+    const nextTedpix = nextClosed ? null : (effectiveTedpix ?? snap.tedpixChangePct);
+    const nextEqualWeight = nextClosed ? null : (effectiveEqualWeight ?? snap.equalWeightChangePct);
+    const nextUsd = liveUsd ?? snap.usdFreeChangePct;
+    const nextGold = liveGold ?? snap.gold18kChangePct;
 
-    const nextEqualWeight = isManual
-      ? snap.equalWeightChangePct ?? (nextClosed ? null : effectiveEqualWeight)
-      : nextClosed
-        ? null
-        : (effectiveEqualWeight ?? snap.equalWeightChangePct);
+    const nextBourseDataAt = hasSnapBourseData ? fetchNow : snap.bourseDataAt;
+    const nextGoldFxDataAt = hasGoldFx ? fetchNow : snap.goldFxDataAt;
 
-    const nextUsd = isManual
-      ? snap.usdFreeChangePct ?? macro.usdFreeChangePct
-      : (macro.usdFreeChangePct ?? snap.usdFreeChangePct);
+    const nextBourseFreshness: AssetFreshnessStatus = hasSnapBourseData
+      ? assessAssetFreshness('bourse', nextBourseDataAt, fetchNow, snapSessionStatus)
+      : snap.bourseDataAt
+        ? assessAssetFreshness('bourse', snap.bourseDataAt, fetchNow, snapSessionStatus)
+        : 'UNAVAILABLE';
 
-    const nextGold = isManual
-      ? snap.gold18kChangePct ?? macro.gold18kChangePct
-      : (macro.gold18kChangePct ?? snap.gold18kChangePct);
+    const nextGoldFxFreshness: AssetFreshnessStatus = hasGoldFx
+      ? assessAssetFreshness('gold_fx', nextGoldFxDataAt, fetchNow)
+      : snap.goldFxDataAt
+        ? assessAssetFreshness('gold_fx', snap.goldFxDataAt, fetchNow)
+        : 'UNAVAILABLE';
+
+    const hasRealNumeric =
+      nextTedpix !== null ||
+      nextEqualWeight !== null ||
+      nextUsd !== null ||
+      nextGold !== null;
+
+    // NEVER stamp actualSource = 'api' when NO real numeric data exists
+    const nextActualSource = hasRealNumeric ? 'api' : snap.actualSource;
 
     const hasAnyUpdate =
       nextTedpix !== snap.tedpixChangePct ||
@@ -533,7 +619,10 @@ export async function autoCalibrateUserMarketReality(
       nextUsd !== snap.usdFreeChangePct ||
       nextGold !== snap.gold18kChangePct ||
       nextClosed !== snap.isBourseClosed ||
-      snap.actualSource === 'consensus_fallback';
+      snapSessionStatus !== snap.bourseSessionStatus ||
+      nextBourseFreshness !== snap.bourseFreshness ||
+      nextGoldFxFreshness !== snap.goldFxFreshness ||
+      nextActualSource !== snap.actualSource;
 
     if (!hasAnyUpdate) continue;
 
@@ -543,11 +632,21 @@ export async function autoCalibrateUserMarketReality(
         tedpixChangePct: nextTedpix,
         equalWeightChangePct: nextEqualWeight,
         isBourseClosed: nextClosed,
+        bourseSessionStatus: snapSessionStatus,
+        bourseDataAt: nextBourseDataAt,
+        bourseFreshness: nextBourseFreshness,
         usdFreeChangePct: nextUsd,
         gold18kChangePct: nextGold,
-        actualSource: isManual ? 'manual_eod' : 'api',
+        goldFxDataAt: nextGoldFxDataAt,
+        goldFxFreshness: nextGoldFxFreshness,
+        actualSource: nextActualSource,
       })
-      .where(eq(schema.marketSnapshots.id, snap.id))
+      .where(
+        and(
+          eq(schema.marketSnapshots.id, snap.id),
+          eq(schema.marketSnapshots.dataOrigin, 'AUTOMATIC')
+        )
+      )
       .returning();
 
     if (saved) {
@@ -557,18 +656,23 @@ export async function autoCalibrateUserMarketReality(
   }
 
   if (updatedCount > 0) {
-    await recalculateUserChannelScores(db, userId);
+    await recalculateUserChannelScores(db, userId, {
+      incrementRetriesOnMissing: false,
+    });
   }
 
   const partialWarning =
     macro.warnings.length > 0 ? macro.warnings.join(' · ') : undefined;
 
-  let message = 'داده‌های واقعی بازار دریافت و کالیبره شد.';
+  let message = 'داده‌های واقعی بازار دریافت و با مهر زمان و تازگی ذخیره شد.';
   if (updatedCount === 0) {
     message = 'تغییر جدیدی برای ثبت روی اسنپ‌شات انتخابی وجود نداشت (مقادیر دستی حفظ شدند).';
   } else if (hasTsetmc && !hasGoldFx) {
     message =
       'شاخص‌های بورس تهران از TSETMC دریافت شد؛ نرخ دلار آزاد و طلا در دسترس نبود و قابل تکمیل دستی است.';
+  } else if (!hasTsetmc && hasGoldFx) {
+    message =
+      'نرخ طلا و ارز دریافت شد؛ شاخص بورس در دسترس نبود و وضعیت جلسه بورس مستقل از فید باقی ماند.';
   }
 
   return {
@@ -607,7 +711,10 @@ router.post(
       );
 
       return res.json({
-        success: result.updatedCount > 0 || result.macro.tedpixChangePct !== null || result.macro.gold18kChangePct !== null,
+        success:
+          result.updatedCount > 0 ||
+          result.macro.tedpixChangePct !== null ||
+          result.macro.gold18kChangePct !== null,
         updatedCount: result.updatedCount,
         snapshot: result.snapshot,
         macro: result.macro,
@@ -616,10 +723,7 @@ router.post(
       });
     } catch (err) {
       console.error('[POST /api/analytics/auto-market-reality]:', err);
-      return res.status(503).json({
-        error: 'خطا در دریافت خودکار داده‌های بازار.',
-        sqlUnavailable: true,
-      });
+      return sendClassifiedError(res, err, 'market_feed');
     }
   })
 );
@@ -639,10 +743,7 @@ router.post('/recalculate', asyncHandler(async (req: AnalyticsAuthenticatedReque
     return res.json({ recalculated: true });
   } catch (err) {
     console.error('[POST /api/analytics/recalculate]:', err);
-    return res.status(503).json({
-      error: 'خطا در بازمحاسبه امتیاز کانال‌ها.',
-      sqlUnavailable: true,
-    });
+    return sendClassifiedError(res, err, 'scoring');
   }
 }));
 
@@ -683,6 +784,13 @@ router.get('/channels/:channelId', asyncHandler(async (req: AnalyticsAuthenticat
         periodLabel: schema.marketSnapshots.periodLabel,
         horizon: schema.channelEvaluations.horizon,
         evaluationStatus: schema.channelEvaluations.evaluationStatus,
+        dataOrigin: schema.channelEvaluations.dataOrigin,
+        algorithmVersion: schema.channelEvaluations.algorithmVersion,
+        retryCount: schema.channelEvaluations.retryCount,
+        lastErrorCategory: schema.channelEvaluations.lastErrorCategory,
+        evaluationStartedAt: schema.channelEvaluations.evaluationStartedAt,
+        baselinePriceAt: schema.channelEvaluations.baselinePriceAt,
+        targetPriceAt: schema.channelEvaluations.targetPriceAt,
         messageCount: schema.channelEvaluations.messageCount,
         bourseStance: schema.channelEvaluations.bourseStance,
         goldFxStance: schema.channelEvaluations.goldFxStance,
@@ -723,10 +831,7 @@ router.get('/channels/:channelId', asyncHandler(async (req: AnalyticsAuthenticat
     });
   } catch (err) {
     console.error('[GET /api/analytics/channels/:channelId]:', err);
-    return res.status(503).json({
-      error: 'خطا در دریافت تاریخچه کانال.',
-      sqlUnavailable: true,
-    });
+    return sendClassifiedError(res, err, 'db');
   }
 }));
 

@@ -2,7 +2,8 @@ import { Router, type Request, type Response } from 'express';
 import { and, eq } from 'drizzle-orm';
 import { db } from '../src/db/index.ts';
 import * as paperSchema from '../src/db/schema.ts';
-import { listReportsFromFirestore, type FirestoreAuthContext } from './firestoreStore.ts';
+import { listReportsFromFirestore } from './pgStore.ts';
+import type { FirestoreAuthContext } from './firestoreStore.ts';
 import {
   getTehranTimeRuleStatus,
   inferAssetClassFromSymbol,
@@ -98,7 +99,7 @@ export async function tryAutoExecuteEligibleOrders(
       return { attempted: false, filledCount: 0, rejectedCount: 0, deferredBefore1230Count: 0 };
     }
 
-    const liveRes = await fetchTicksForSymbols(activeSymbols);
+    const liveRes = await fetchTicksForSymbols(activeSymbols, userId);
     const tickMap = new Map<string, Tick>();
     for (const [sym, tick] of Object.entries(liveRes.ticks)) {
       tickMap.set(sym, {
@@ -462,7 +463,7 @@ router.post('/ticks/fetch', asyncHandler(async (req: PaperAuthenticatedRequest, 
       });
     }
 
-    const { ticks, errors } = await fetchTicksForSymbols(uniqueSymbols);
+    const { ticks, errors } = await fetchTicksForSymbols(uniqueSymbols, authCtx.uid);
     return res.json({
       success: true,
       ticks,
@@ -537,7 +538,7 @@ router.post('/process', asyncHandler(async (req: PaperAuthenticatedRequest, res:
     if (fetchLiveMissing) {
       const missingSymbols = activeSymbols.filter((s) => !tickMap.has(s));
       if (missingSymbols.length > 0) {
-        const liveRes = await fetchTicksForSymbols(missingSymbols);
+        const liveRes = await fetchTicksForSymbols(missingSymbols, authCtx.uid);
         for (const [sym, tick] of Object.entries(liveRes.ticks)) {
           tickMap.set(sym, {
             lastPrice: tick.lastPrice,

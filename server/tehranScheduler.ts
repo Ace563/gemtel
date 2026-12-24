@@ -1,5 +1,5 @@
 import { and, desc, eq } from 'drizzle-orm';
-import { db } from '../src/db/index.ts';
+import { db, withDbRetry } from '../src/db/index.ts';
 import * as schema from '../src/db/schema.ts';
 import type {
   AutoScheduleConfig,
@@ -230,7 +230,10 @@ export async function getOrCreateAutoScheduleConfig(
 }
 
 export async function listAllEnabledAutoScheduleConfigs(): Promise<AutoScheduleConfig[]> {
-  const rows = await db.select().from(schema.autoScheduleConfigs);
+  const rows = await withDbRetry(() => db.select().from(schema.autoScheduleConfigs), {
+    retries: 3,
+    baseDelayMs: 1000,
+  });
   return rows.map(serializeConfig);
 }
 

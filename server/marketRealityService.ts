@@ -8,6 +8,7 @@ import type {
 } from '../src/types/index.ts';
 import { getTehranTimeRuleStatus } from './paperConstants.ts';
 import { fetchLiveTsetmcTick, fetchTicksForSymbols } from './paperMarketFeed.ts';
+import { fetchBrsApiIndices } from './brsApiService.ts';
 
 const MARKET_HTTP_HEADERS = {
   'User-Agent':
@@ -82,23 +83,44 @@ function extractIndexMetrics(row: Record<string, any>): {
   };
 }
 
-export async function fetchTsetmcMarketIndices(): Promise<{
+export async function fetchTsetmcMarketIndices(_userId?: string): Promise<{
   tedpixValue: number | null;
   tedpixChangePct: number | null;
   equalWeightValue: number | null;
   equalWeightChangePct: number | null;
   error?: string;
 }> {
-  const endpoints = [
-    'https://cdn.tsetmc.com/api/Index/GetIndexB1LastAll/SelectedIndexes/1',
-    'https://cdn.tsetmc.com/api/Index/GetIndexB1LastAll/All/1',
-  ];
-
   let tedpixValue: number | null = null;
   let tedpixChangePct: number | null = null;
   let equalWeightValue: number | null = null;
   let equalWeightChangePct: number | null = null;
   let lastErr: string | undefined;
+
+  // Primary source: BrsApi.ir TSETMC_Index with persistent PostgreSQL cache & quota guard
+  try {
+    const brsIdx = await fetchBrsApiIndices({ force: false, mode: 'auto' });
+    if (brsIdx.tedpixValue !== null) tedpixValue = brsIdx.tedpixValue;
+    if (brsIdx.tedpixChangePct !== null) tedpixChangePct = brsIdx.tedpixChangePct;
+    if (brsIdx.equalWeightValue !== null) equalWeightValue = brsIdx.equalWeightValue;
+    if (brsIdx.equalWeightChangePct !== null) equalWeightChangePct = brsIdx.equalWeightChangePct;
+    if (brsIdx.error) lastErr = brsIdx.error;
+  } catch (err: any) {
+    lastErr = err?.message || 'خطا در دریافت شاخص‌های BrsApi';
+  }
+
+  if (tedpixChangePct !== null && equalWeightChangePct !== null) {
+    return {
+      tedpixValue,
+      tedpixChangePct,
+      equalWeightValue,
+      equalWeightChangePct,
+    };
+  }
+
+  const endpoints = [
+    'https://cdn.tsetmc.com/api/Index/GetIndexB1LastAll/SelectedIndexes/1',
+    'https://cdn.tsetmc.com/api/Index/GetIndexB1LastAll/All/1',
+  ];
 
   for (const url of endpoints) {
     if (tedpixChangePct !== null && equalWeightChangePct !== null) break;
@@ -341,10 +363,12 @@ export async function fetchLiveGoldAndUsdRates(): Promise<{
   };
 }
 
-export async function fetchLiveMarketMacroSnapshot(): Promise<LiveMarketMacroSnapshot> {
+export async function fetchLiveMarketMacroSnapshot(
+  userId?: string
+): Promise<LiveMarketMacroSnapshot> {
   const clock = getTehranTimeRuleStatus();
   const [indicesRes, goldFxRes] = await Promise.all([
-    fetchTsetmcMarketIndices(),
+    fetchTsetmcMarketIndices(userId),
     fetchLiveGoldAndUsdRates(),
   ]);
 
@@ -563,7 +587,8 @@ function classifyTickerAlignment(
 }
 
 export async function buildReportMarketComparison(
-  report: DailyReport
+  report: DailyReport,
+  userId?: string
 ): Promise<ReportMarketComparison> {
   const tickerSentimentMap = new Map<string, 'BULLISH' | 'BEARISH' | 'NEUTRAL'>();
   const orderedTickers: string[] = [];
@@ -584,9 +609,9 @@ export async function buildReportMarketComparison(
   }
 
   const [macro, ticksRes] = await Promise.all([
-    fetchLiveMarketMacroSnapshot(),
+    fetchLiveMarketMacroSnapshot(userId),
     orderedTickers.length > 0
-      ? fetchTicksForSymbols(orderedTickers)
+      ? fetchTicksForSymbols(orderedTickers, userId)
       : Promise.resolve<{
           ticks: Record<string, PaperMarketTick>;
           errors: Record<string, string>;

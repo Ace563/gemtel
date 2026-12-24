@@ -782,12 +782,13 @@ export const AnalystChatTab: React.FC<AnalystChatTabProps> = ({
                 ['includeYouTubeWeb', 'یوتیوب و وب'],
                 ['includeAnalytics', 'رتبه‌بندی کانال‌ها'],
                 ['includePaper', 'سبد آزمایشی'],
+                ['includeCodal', 'اطلاعیه‌های کدال'],
               ] as Array<[keyof ChatContextScope, string]>
             ).map(([key, label]) => (
               <label key={key} className="inline-flex items-center gap-1.5 cursor-pointer select-none">
                 <input
                   type="checkbox"
-                  checked={contextScope[key]}
+                  checked={key === 'includeCodal' ? contextScope[key] !== false : Boolean(contextScope[key])}
                   onChange={() => handleScopeToggle(key)}
                   className="rounded border-slate-700 bg-[#0B111E] text-blue-600 focus:ring-0"
                 />

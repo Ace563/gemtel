@@ -22,6 +22,7 @@ import {
   Globe,
   Eye,
   Activity,
+  Building2,
 } from 'lucide-react';
 import type {
   DailyReport,
@@ -45,6 +46,7 @@ interface DailyReportViewProps {
   reportError?: string | null;
   onInspectEvidence: (payload: EvidenceDrawerPayload) => void;
   onCompareWithMarket?: (reportId: string) => Promise<void>;
+  onVerifyReportWithCodal?: (reportId: string) => Promise<void>;
 }
 
 function formatSignedPct(val: number | null | undefined): string {
@@ -84,12 +86,24 @@ export const DailyReportView: React.FC<DailyReportViewProps> = ({
   reportError,
   onInspectEvidence,
   onCompareWithMarket,
+  onVerifyReportWithCodal,
 }) => {
   const [selectedReportId, setSelectedReportId] = useState<string | null>(
     reports.length > 0 ? reports[0].id : null
   );
   const [copied, setCopied] = useState(false);
   const [comparingReportId, setComparingReportId] = useState<string | null>(null);
+  const [verifyingCodalReportId, setVerifyingCodalReportId] = useState<string | null>(null);
+
+  const handleVerifyCodalClick = async (reportId: string) => {
+    if (!onVerifyReportWithCodal || verifyingCodalReportId) return;
+    setVerifyingCodalReportId(reportId);
+    try {
+      await onVerifyReportWithCodal(reportId);
+    } finally {
+      setVerifyingCodalReportId(null);
+    }
+  };
 
   const handleCompareClick = async (reportId: string) => {
     if (!onCompareWithMarket || comparingReportId) return;
@@ -799,7 +813,24 @@ ${activeReport.actionableStrategy}
             {/* Hot Tickers Table/Rows */}
             {activeReport.hotTickers && activeReport.hotTickers.length > 0 && (
               <section className="space-y-3 border-b border-slate-800 pb-6">
-                <h3 className="text-sm font-bold text-white">دیده‌بان نمادها و دارایی‌های شاخص</h3>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-sm font-bold text-white">دیده‌بان نمادها و دارایی‌های شاخص</h3>
+                  {onVerifyReportWithCodal && (
+                    <button
+                      type="button"
+                      disabled={verifyingCodalReportId === activeReport.id}
+                      onClick={() => void handleVerifyCodalClick(activeReport.id)}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-slate-700 bg-[#0B111E] hover:bg-slate-800 disabled:opacity-50 text-xs text-slate-200 transition-colors whitespace-nowrap"
+                    >
+                      <Building2 className="w-3.5 h-3.5 text-blue-400" />
+                      <span>
+                        {verifyingCodalReportId === activeReport.id
+                          ? 'در حال بررسی کدال...'
+                          : 'راستی‌آزمایی با کدال'}
+                      </span>
+                    </button>
+                  )}
+                </div>
                 <div className="divide-y divide-slate-800">
                   {activeReport.hotTickers.map((item, idx) => {
                     const cleanTicker = item.ticker.trim().replace(/^#/, '');
@@ -861,6 +892,48 @@ ${activeReport.actionableStrategy}
                                   </span>
                                 </>
                               )}
+                            </div>
+                          )}
+                          {item.codalVerification && (
+                            <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
+                              <span
+                                className={
+                                  item.codalVerification.status === 'VERIFIED_FILING'
+                                    ? 'text-emerald-400 font-semibold'
+                                    : item.codalVerification.status === 'UNAVAILABLE'
+                                    ? 'text-amber-300'
+                                    : 'text-slate-400'
+                                }
+                              >
+                                {item.codalVerification.status === 'VERIFIED_FILING'
+                                  ? `کدال: تایید‌شده (#${item.codalVerification.tracingNo || '—'})`
+                                  : item.codalVerification.status === 'UNAVAILABLE'
+                                  ? 'کدال: خارج از دسترس'
+                                  : 'کدال: بدون اطلاعیه اخیر'}
+                              </span>
+                              {item.codalVerification.publishedAtJalali && (
+                                <>
+                                  <span aria-hidden="true" className="text-slate-600">·</span>
+                                  <span className="font-mono tabular-nums" dir="ltr">
+                                    {item.codalVerification.publishedAtJalali}
+                                  </span>
+                                </>
+                              )}
+                              {item.codalVerification.status === 'VERIFIED_FILING' &&
+                                safeHref(item.codalVerification.codalUrl) && (
+                                  <>
+                                    <span aria-hidden="true" className="text-slate-600">·</span>
+                                    <a
+                                      href={safeHref(item.codalVerification.codalUrl)}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="inline-flex items-center gap-1 text-blue-400 hover:text-blue-300"
+                                    >
+                                      <span>سند رسمی</span>
+                                      <ExternalLink className="w-3 h-3" />
+                                    </a>
+                                  </>
+                                )}
                             </div>
                           )}
                         </div>

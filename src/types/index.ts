@@ -217,6 +217,7 @@ export interface HotTicker {
   keyReason: string;
   outlook: string;
   sources?: ReportEvidenceSource[];
+  codalVerification?: CodalEvidenceRef;
 }
 
 export type TickerRealityAlignment =
@@ -345,6 +346,13 @@ export interface MarketSnapshotItem {
   usdFreeChangePct: number | null;
   gold18kChangePct: number | null;
   actualSource: 'manual_eod' | 'api' | 'consensus_fallback';
+  dataOrigin?: 'AUTOMATIC' | 'MANUAL_CALIBRATION';
+  algorithmVersion?: string;
+  bourseSessionStatus?: 'OPEN' | 'CLOSED' | 'UNKNOWN';
+  bourseDataAt?: string | null;
+  bourseFreshness?: 'ACTIVE' | 'STALE' | 'UNAVAILABLE';
+  goldFxDataAt?: string | null;
+  goldFxFreshness?: 'ACTIVE' | 'STALE' | 'UNAVAILABLE';
   memorySummary: string;
   createdAt: string;
 }
@@ -378,7 +386,21 @@ export interface ChannelEvaluationHistoryItem {
   reportId: string;
   periodLabel: string | null;
   horizon: '24h' | '3d' | '7d';
-  evaluationStatus: 'evaluated' | 'pending_horizon' | 'skipped_holiday';
+  evaluationStatus:
+    | 'PENDING'
+    | 'MISSING_DATA'
+    | 'COMPLETED'
+    | 'INVALID'
+    | 'evaluated'
+    | 'pending_horizon'
+    | 'skipped_holiday';
+  dataOrigin?: 'AUTOMATIC' | 'MANUAL_CALIBRATION';
+  algorithmVersion?: string;
+  retryCount?: number;
+  lastErrorCategory?: 'DB_ERROR' | 'MARKET_FEED_ERROR' | 'SCORING_ERROR' | null;
+  evaluationStartedAt?: string | null;
+  baselinePriceAt?: string | null;
+  targetPriceAt?: string | null;
   messageCount: number;
   bourseStance: number | null;
   goldFxStance: number | null;
@@ -406,6 +428,12 @@ export interface AnalyticsOverviewResponse {
   } | null;
   snapshots: MarketSnapshotItem[];
   channels: ChannelScoreItem[];
+  evaluationStatusCounts?: {
+    PENDING: number;
+    MISSING_DATA: number;
+    COMPLETED: number;
+    INVALID: number;
+  };
 }
 
 export interface TrackedChannel {
@@ -621,6 +649,7 @@ export interface ChatContextScope {
   includeYouTubeWeb: boolean;
   includeAnalytics: boolean;
   includePaper: boolean;
+  includeCodal?: boolean;
 }
 
 export interface ChatSessionItem {
@@ -653,3 +682,513 @@ export interface AudioTranscriptionResult {
   charCount: number;
 }
 
+export type CodalCategory =
+  | 'material_disclosure'
+  | 'monthly_activity'
+  | 'financial_statement'
+  | 'assembly_capital';
+
+export type CodalFreshness = 'ACTIVE' | 'STALE' | 'UNAVAILABLE';
+
+export type CodalVerificationStatus =
+  | 'VERIFIED_FILING'
+  | 'NO_RECENT_FILING'
+  | 'UNAVAILABLE';
+
+export interface CodalEvidenceRef {
+  status: CodalVerificationStatus;
+  tracingNo?: number;
+  title?: string;
+  category?: CodalCategory;
+  disclosureGroup?: 'A' | 'B';
+  publishedAtJalali?: string;
+  codalUrl?: string;
+  checkedAt: string;
+  note: string;
+}
+
+export interface CodalWatchSymbolItem {
+  id: string;
+  symbol: string;
+  companyName?: string;
+  source: 'manual' | 'auto_channel' | 'paper_portfolio';
+  enabled: boolean;
+  lastSyncedAt?: string;
+  lastSyncStatus: 'idle' | 'success' | 'unavailable' | 'error';
+  lastError?: string;
+  lettersCount: number;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface CodalMetricItem {
+  id?: number;
+  tracingNo: number;
+  symbol: string;
+  category: CodalCategory;
+  periodLabel: string | null;
+  monthlyRevenue: number | null;
+  cumulativeRevenue: number | null;
+  revenueMomPct: number | null;
+  revenueYoyPct: number | null;
+  epsReported: number | null;
+  epsChangePct: number | null;
+  dataOrigin: 'AUTOMATIC' | 'MANUAL_CALIBRATION';
+  freshness: CodalFreshness;
+  parserVersion: string;
+  fetchedAt: string;
+  updatedAt: string;
+}
+
+export interface CodalLetterItem {
+  id: string;
+  tracingNo: number;
+  symbol: string;
+  companyName?: string;
+  title: string;
+  letterCode?: string;
+  category: CodalCategory;
+  disclosureGroup?: 'A' | 'B';
+  publishedAtJalali?: string;
+  publishedAtIso?: string;
+  isAudited: boolean;
+  hasPdf: boolean;
+  hasExcel: boolean;
+  codalUrl: string;
+  pdfUrl?: string;
+  excelUrl?: string;
+  dataOrigin: 'AUTOMATIC' | 'MANUAL_CALIBRATION';
+  freshness: CodalFreshness;
+  fetchedAt: string;
+  aiSummary?: string;
+  metrics?: CodalMetricItem | null;
+}
+
+export interface CodalSuggestedSymbol {
+  symbol: string;
+  source: 'auto_channel' | 'paper_portfolio';
+  mentionsCount: number;
+  reason: string;
+  alreadyWatched: boolean;
+}
+
+export type BrsApiServiceId =
+  | 'TSETMC_AllSymbols'
+  | 'TSETMC_Index'
+  | 'TSETMC_Symbol'
+  | 'TSETMC_Nav'
+  | 'TSETMC_Transaction'
+  | 'TSETMC_History'
+  | 'TSETMC_Candlestick'
+  | 'TSETMC_Shareholder'
+  | 'CODAL_Announcement'
+  | 'IME_Futures'
+  | 'IME_Option'
+  | 'IME_Certificate'
+  | 'IME_Fund'
+  | 'IME_Physical'
+  | 'Market_CGCC';
+
+export interface BrsApiServiceQuotaStatus {
+  serviceId: BrsApiServiceId;
+  displayNameFa: string;
+  enabled: boolean;
+  phase: number;
+  dailyLimit: number;
+  reservedManual: number;
+  autoCap: number;
+  internalUsed: number;
+  internalAutoUsed: number;
+  internalManualUsed: number;
+  providerReportedUsed: number | null;
+  providerReportedLimit: number | null;
+  effectiveUsed: number;
+  remainingTotal: number;
+  remainingAuto: number;
+  driftCount: number;
+  hasDrift: boolean;
+  suspectedExternalUsage: boolean;
+  accountExp: string | null;
+  lastRequestAt: string | null;
+  lastSuccessAt: string | null;
+  lastReconciledAt: string | null;
+  lastError: string | null;
+  cacheTtlMarketMs: number;
+  cacheTtlOffHoursMs: number;
+  policyNote: string;
+}
+
+export interface BrsApiCodalSyncCheckpoint {
+  scopeKey: string;
+  syncId: string;
+  symbolFilter: string | null;
+  lastCompletedPage: number;
+  totalPagesSeen: number | null;
+  totalAnnouncementsSeen: number | null;
+  budgetEstimated: number;
+  requestsUsed: number;
+  status: 'idle' | 'completed' | 'paused_budget' | 'paused_rate_limit' | 'error';
+  stoppedReason: string | null;
+  lastFetchedAt: string | null;
+  nextRecommendedAt: string | null;
+}
+
+export interface BrsApiStatusSnapshot {
+  configured: boolean;
+  tehranDateKey: string;
+  dailyResetPolicy: string;
+  isTseMarketHours: boolean;
+  minSpacingMs: number;
+  rate5Min: {
+    internalUsed: number;
+    limit: number;
+    providerUsed: number | null;
+    providerLimit: number | null;
+    windowStartedAt: string;
+    reconciledAt: string | null;
+  };
+  indicesCache: {
+    hasData: boolean;
+    tedpixValue: number | null;
+    tedpixChangePct: number | null;
+    equalWeightValue: number | null;
+    equalWeightChangePct: number | null;
+    marketState: string | null;
+    sourceDate: string | null;
+    sourceTime: string | null;
+    fetchedAt: string | null;
+  };
+  allSymbolsCache: {
+    hasData: boolean;
+    symbolCount: number;
+    fetchedAt: string | null;
+  };
+  codalCheckpoint: BrsApiCodalSyncCheckpoint | null;
+  services: BrsApiServiceQuotaStatus[];
+}
+
+export interface CodalOverviewResponse {
+  success: boolean;
+  codalReachable: boolean | null;
+  baseUrlConfigured: boolean;
+  lastCheckedAt: string | null;
+  brsApiStatus?: BrsApiStatusSnapshot | null;
+  watchlist: CodalWatchSymbolItem[];
+  letters: CodalLetterItem[];
+  suggestions: CodalSuggestedSymbol[];
+  stats: {
+    watchedCount: number;
+    lettersCount: number;
+    materialDisclosuresCount: number;
+    monthlyReportsCount: number;
+    financialStatementsCount: number;
+    assemblyCapitalCount: number;
+    metricsCount: number;
+  };
+}
+
+export interface BrsApiSymbolListItem {
+  symbol: string;
+  rawSymbol: string;
+  symbolName: string | null;
+  sectorName: string | null;
+  lastPrice: number | null;
+  closingPrice: number | null;
+  yesterdayPrice: number | null;
+  lastChangePct: number | null;
+  closingChangePct: number | null;
+  dayVolume: number | null;
+  dayValue: number | null;
+  tradesCount: number | null;
+  thresholdMin: number | null;
+  thresholdMax: number | null;
+  eps: number | null;
+  pe: number | null;
+  marketCap: number | null;
+  sourceTime: string | null;
+  fetchedAt: string;
+}
+
+export interface BrsApiSymbolDetailData {
+  symbol: string;
+  rawSymbol: string;
+  symbolName: string | null;
+  companyName: string | null;
+  marketName: string | null;
+  sectorName: string | null;
+  insCode: string | null;
+  isin: string | null;
+  lastPrice: number | null;
+  closingPrice: number | null;
+  yesterdayPrice: number | null;
+  openPrice: number | null;
+  highPrice: number | null;
+  lowPrice: number | null;
+  lastChangePct: number | null;
+  closingChangePct: number | null;
+  dayVolume: number | null;
+  dayValue: number | null;
+  tradesCount: number | null;
+  baseVolume: number | null;
+  sharesCount: number | null;
+  thresholdMin: number | null;
+  thresholdMax: number | null;
+  eps: number | null;
+  pe: number | null;
+  sectorPe: number | null;
+  marketCap: number | null;
+  buyIndividualCount: number | null;
+  buyIndividualVolume: number | null;
+  buyLegalVolume: number | null;
+  sellIndividualCount: number | null;
+  sellIndividualVolume: number | null;
+  sellLegalVolume: number | null;
+  orderBook: Array<{
+    level: number;
+    bidCount: number | null;
+    bidVolume: number | null;
+    bidPrice: number | null;
+    askPrice: number | null;
+    askVolume: number | null;
+    askCount: number | null;
+  }>;
+  sourceDate: string | null;
+  sourceTime: string | null;
+  fetchedAt: string;
+  fromCache: boolean;
+  lastOrigin?: 'manual' | 'auto_eod';
+}
+
+export interface BrsApiHistoryRow {
+  date: string;
+  dateGregorian: string | null;
+  open: number | null;
+  high: number | null;
+  low: number | null;
+  close: number | null;
+  last: number | null;
+  yesterday: number | null;
+  changePct: number | null;
+  volume: number | null;
+  value: number | null;
+  tradesCount: number | null;
+  buyIndividualCount: number | null;
+  buyIndividualVolume: number | null;
+  sellIndividualCount: number | null;
+  sellIndividualVolume: number | null;
+}
+
+export interface BrsApiHistoryData {
+  symbol: string;
+  rawSymbol: string;
+  insCode?: string | null;
+  isin?: string | null;
+  rowCount: number;
+  lastMarketDate?: string | null;
+  avgVolume20d: number | null;
+  avgVolumeSampleCount?: number;
+  avgVolumeStartDate?: string | null;
+  avgVolumeEndDate?: string | null;
+  avgVolumeUnit?: 'shares';
+  avgVolumeIsValid20d?: boolean;
+  rows: BrsApiHistoryRow[];
+  fetchedAt: string;
+  fromCache: boolean;
+  lastOrigin?: 'manual' | 'auto_eod';
+}
+
+export interface BrsApiCandle {
+  date: string;
+  time: number | null;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+}
+
+export interface BrsApiCandlestickData {
+  symbol: string;
+  rawSymbol: string;
+  insCode?: string | null;
+  isin?: string | null;
+  candleType: number;
+  candleCount: number;
+  lastMarketDate?: string | null;
+  candles: BrsApiCandle[];
+  fetchedAt: string;
+  fromCache: boolean;
+  lastOrigin?: 'manual' | 'auto_eod';
+}
+
+export interface MigrationCollectionReport {
+  collection: string;
+  readCount: number;
+  insertedCount: number;
+  updatedOrExistingCount: number;
+  error?: string;
+}
+
+export interface MigrationStatusResponse {
+  success: boolean;
+  storageEngine: 'postgresql';
+  authEngine: 'firebase_auth';
+  hasRun: boolean;
+  lastRun: {
+    id: number;
+    status: string;
+    startedAt: string;
+    finishedAt: string | null;
+    totalRead: number;
+    totalInserted: number;
+    reports: MigrationCollectionReport[];
+    error: string | null;
+  } | null;
+  pgCounts: {
+    channels: number;
+    messages: number;
+    reports: number;
+    signals: number;
+    ytChannels: number;
+    ytVideos: number;
+    webSources: number;
+    webArticles: number;
+    codalWatchlist: number;
+    codalLetters: number;
+  };
+}
+
+export type BrsApiErrorCode =
+  | 'not_configured'
+  | 'invalid_key'
+  | 'http_403'
+  | 'rate_limited_429'
+  | 'rate_limit_5min'
+  | 'timeout'
+  | 'service_disabled'
+  | 'reserved_for_manual'
+  | 'daily_quota_exhausted'
+  | 'invalid_json'
+  | 'empty_response'
+  | 'stale_or_incomplete'
+  | 'network_error'
+  | 'http_error';
+
+export interface BrsApiEodSessionOverride {
+  closed?: boolean;
+  runHour?: number;
+  runMinute?: number;
+  note?: string;
+}
+
+export interface BrsApiEodConfig {
+  enabled: boolean;
+  runHour: number;
+  runMinute: number;
+  holidays: string[]; // YYYY-MM-DD (Asia/Tehran)
+  sessionOverrides: Record<string, BrsApiEodSessionOverride>;
+  updatedAt: string;
+}
+
+export interface BrsApiEodScoreBreakdown {
+  portfolio: number;
+  codalWatchlist: number;
+  reports: number;
+  uniqueNewsEvents: number;
+  sectorLeader: number;
+}
+
+export interface BrsApiEodRankedSymbol {
+  symbol: string;
+  rawSymbol: string;
+  symbolName: string | null;
+  sectorName: string | null;
+  insCode: string | null;
+  isin: string | null;
+  totalScore: number;
+  independentSourcesCount: number;
+  reasons: string[];
+  breakdown: BrsApiEodScoreBreakdown;
+  cacheFresh: {
+    TSETMC_Symbol: boolean;
+    TSETMC_History: boolean;
+    TSETMC_Candlestick: boolean;
+  };
+}
+
+export interface BrsApiEodRejectedCandidate {
+  rawInput: string;
+  normalized: string;
+  reason: string;
+}
+
+export interface BrsApiEodServiceSummary {
+  succeeded: number;
+  cacheHit: number;
+  failed: number;
+  skippedBudget: number;
+  skippedRateLimit: number;
+  skippedTimeout: number;
+  errorsByCode: Record<string, number>;
+}
+
+export interface BrsApiEodRunItemView {
+  symbol: string;
+  rawSymbol: string;
+  insCode: string | null;
+  serviceId: string;
+  status: string;
+  httpStatus: number | null;
+  errorCode: string | null;
+  errorMessage: string | null;
+  fromCache: boolean;
+  completedAt: string | null;
+}
+
+export interface BrsApiEodRunView {
+  id: number;
+  tehranDateKey: string;
+  runKind: 'daily_auto' | 'manual_force';
+  triggerSource: string;
+  status: string;
+  errorCode: string | null;
+  errorMessage: string | null;
+  queue: BrsApiEodRankedSymbol[];
+  rejected: BrsApiEodRejectedCandidate[];
+  summary: {
+    baseRefresh?: {
+      indexOk?: boolean;
+      indexErrorCode?: string | null;
+      allSymbolsOk?: boolean;
+      allSymbolsErrorCode?: string | null;
+      codalStatus?: string;
+      codalErrorCode?: string | null;
+      codalIndependentNote?: string | null;
+    };
+    services?: Record<string, BrsApiEodServiceSummary>;
+    totalRequestsSent?: number;
+  };
+  startedAt: string;
+  finishedAt: string | null;
+  items?: BrsApiEodRunItemView[];
+}
+
+export interface BrsApiEodOverviewResponse {
+  success: boolean;
+  configured: boolean;
+  config: BrsApiEodConfig;
+  schedule: {
+    tehranNowLabel: string;
+    tehranDateKey: string;
+    isTradingDay: boolean;
+    holidayReason: string | null;
+    effectiveRunHour: number;
+    effectiveRunMinute: number;
+    nextRunLabel: string;
+  };
+  quotas: BrsApiServiceQuotaStatus[];
+  previewQueue: BrsApiEodRankedSymbol[];
+  previewRejected: BrsApiEodRejectedCandidate[];
+  allSymbolsCachedCount: number;
+  runs: BrsApiEodRunView[];
+}

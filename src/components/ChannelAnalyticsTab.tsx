@@ -63,9 +63,39 @@ function statusLabel(status: ChannelEvaluationHistoryItem['evaluationStatus']): 
   text: string;
   cls: string;
 } {
-  if (status === 'evaluated') return { text: 'ارزیابی‌شده', cls: 'text-emerald-400' };
-  if (status === 'skipped_holiday') return { text: 'تعطیلی بورس', cls: 'text-amber-300' };
-  return { text: 'در انتظار افق', cls: 'text-slate-400' };
+  if (status === 'COMPLETED' || status === 'evaluated') {
+    return { text: 'تکمیل‌شده', cls: 'text-emerald-400' };
+  }
+  if (status === 'MISSING_DATA' || status === 'skipped_holiday') {
+    return { text: 'داده ناموجود', cls: 'text-amber-300' };
+  }
+  if (status === 'INVALID') {
+    return { text: 'نامعتبر', cls: 'text-rose-400' };
+  }
+  return { text: 'در انتظار داده واقعی', cls: 'text-slate-400' };
+}
+
+function freshnessLabel(freshness?: 'ACTIVE' | 'STALE' | 'UNAVAILABLE'): {
+  text: string;
+  cls: string;
+} {
+  if (freshness === 'ACTIVE') return { text: 'به‌روز', cls: 'text-emerald-400' };
+  if (freshness === 'STALE') return { text: 'منقضی', cls: 'text-amber-300' };
+  return { text: 'ناموجود', cls: 'text-slate-400' };
+}
+
+function sessionStatusLabel(status?: 'OPEN' | 'CLOSED' | 'UNKNOWN'): string {
+  if (status === 'OPEN') return 'باز';
+  if (status === 'CLOSED') return 'تعطیل';
+  return 'نامشخص';
+}
+
+function formatCategorizedError(data: any, fallback: string): string {
+  const msg = data?.error || fallback;
+  if (data?.errorCategory === 'DB_ERROR') return `خطای پایگاه‌داده: ${msg}`;
+  if (data?.errorCategory === 'MARKET_FEED_ERROR') return `خطای فید بازار: ${msg}`;
+  if (data?.errorCategory === 'SCORING_ERROR') return `خطای منطق امتیازدهی: ${msg}`;
+  return msg;
 }
 
 function detectTehranWeekend(isoDate: string): boolean {
@@ -142,7 +172,7 @@ export const ChannelAnalyticsTab: React.FC<ChannelAnalyticsTabProps> = ({
       const res = await authFetch(`/api/analytics/overview?${params.toString()}`);
       const data = await res.json();
       if (!res.ok) {
-        setLocalError(data?.error || 'امکان دریافت داده‌های تحلیلی وجود ندارد.');
+        setLocalError(formatCategorizedError(data, 'امکان دریافت داده‌های تحلیلی وجود ندارد.'));
         return;
       }
       setOverview(data as AnalyticsOverviewResponse);
@@ -186,9 +216,11 @@ export const ChannelAnalyticsTab: React.FC<ChannelAnalyticsTabProps> = ({
       selectedSnapshot.gold18kChangePct !== null ? String(selectedSnapshot.gold18kChangePct) : ''
     );
     const closedDefault =
-      selectedSnapshot.actualSource === 'manual_eod' || selectedSnapshot.actualSource === 'api'
-        ? selectedSnapshot.isBourseClosed
-        : selectedSnapshot.isBourseClosed || detectTehranWeekend(selectedSnapshot.reportTimestamp);
+      selectedSnapshot.bourseSessionStatus
+        ? selectedSnapshot.bourseSessionStatus === 'CLOSED'
+        : selectedSnapshot.actualSource === 'manual_eod' || selectedSnapshot.actualSource === 'api'
+          ? selectedSnapshot.isBourseClosed
+          : selectedSnapshot.isBourseClosed || detectTehranWeekend(selectedSnapshot.reportTimestamp);
     setIsBourseClosed(closedDefault);
     setAutoFetchNote(null);
   }, [selectedSnapshot, selectedReportId]);
@@ -544,22 +576,46 @@ export const ChannelAnalyticsTab: React.FC<ChannelAnalyticsTabProps> = ({
               </div>
               <div className="flex flex-wrap items-center gap-3">
                 {selectedSnapshot && (
-                  <div className="text-xs font-mono tabular-nums text-slate-400">
-                    وضعیت بازه انتخابی:{' '}
-                    <span
-                      className={
+                  <div className="flex flex-wrap items-center gap-3 text-xs font-mono tabular-nums text-slate-400">
+                    <span>
+                      منشأ:{' '}
+                      <span
+                        className={
+                          selectedSnapshot.dataOrigin === 'MANUAL_CALIBRATION' ||
+                          selectedSnapshot.actualSource === 'manual_eod'
+                            ? 'text-emerald-400'
+                            : selectedSnapshot.actualSource === 'api'
+                              ? 'text-blue-400'
+                              : 'text-amber-300'
+                        }
+                      >
+                        {selectedSnapshot.dataOrigin === 'MANUAL_CALIBRATION' ||
                         selectedSnapshot.actualSource === 'manual_eod'
-                          ? 'text-emerald-400'
+                          ? 'کالیبراسیون دستی (محافظت‌شده)'
                           : selectedSnapshot.actualSource === 'api'
-                            ? 'text-blue-400'
-                            : 'text-amber-300'
-                      }
-                    >
-                      {selectedSnapshot.actualSource === 'manual_eod'
-                        ? 'واقعیت ثبت‌شده (دستی)'
-                        : selectedSnapshot.actualSource === 'api'
-                          ? 'واقعیت خودکار (API)'
-                          : 'در انتظار واقعیت (مبتنی بر اجماع)'}
+                            ? 'خودکار (API)'
+                            : 'در انتظار داده واقعی'}
+                      </span>
+                    </span>
+                    <span className="text-slate-600" aria-hidden="true">·</span>
+                    <span>
+                      بورس:{' '}
+                      <span className="text-slate-200">
+                        {sessionStatusLabel(
+                          selectedSnapshot.bourseSessionStatus ||
+                            (selectedSnapshot.isBourseClosed ? 'CLOSED' : 'UNKNOWN')
+                        )}
+                      </span>{' '}
+                      <span className={freshnessLabel(selectedSnapshot.bourseFreshness).cls}>
+                        ({freshnessLabel(selectedSnapshot.bourseFreshness).text})
+                      </span>
+                    </span>
+                    <span className="text-slate-600" aria-hidden="true">·</span>
+                    <span>
+                      طلا/ارز:{' '}
+                      <span className={freshnessLabel(selectedSnapshot.goldFxFreshness).cls}>
+                        {freshnessLabel(selectedSnapshot.goldFxFreshness).text}
+                      </span>
                     </span>
                   </div>
                 )}
@@ -585,6 +641,28 @@ export const ChannelAnalyticsTab: React.FC<ChannelAnalyticsTabProps> = ({
               </div>
             )}
 
+            {overview?.evaluationStatusCounts && (
+              <div className="flex flex-wrap items-center gap-4 text-[11px] font-mono tabular-nums text-slate-400 bg-[#0B111E] border border-slate-800/80 rounded-lg px-3.5 py-2">
+                <span className="text-emerald-400">
+                  تکمیل‌شده: {overview.evaluationStatusCounts.COMPLETED}
+                </span>
+                <span className="text-slate-300">
+                  در انتظار: {overview.evaluationStatusCounts.PENDING}
+                </span>
+                <span className="text-amber-300">
+                  داده ناموجود: {overview.evaluationStatusCounts.MISSING_DATA}
+                </span>
+                <span className="text-rose-400">
+                  نامعتبر: {overview.evaluationStatusCounts.INVALID}
+                </span>
+                {selectedSnapshot?.algorithmVersion && (
+                  <span className="mr-auto text-slate-500">
+                    نسخه الگوریتم: {selectedSnapshot.algorithmVersion}
+                  </span>
+                )}
+              </div>
+            )}
+
             <form onSubmit={handleSaveMarketReality} className="space-y-4">
               <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
                 <div className="md:col-span-4 space-y-1.5">
@@ -597,15 +675,15 @@ export const ChannelAnalyticsTab: React.FC<ChannelAnalyticsTabProps> = ({
                     {snapshots.map((snap) => (
                       <option key={snap.reportId} value={snap.reportId}>
                         {snap.periodLabel} ·{' '}
-                        {snap.actualSource === 'manual_eod'
+                        {snap.dataOrigin === 'MANUAL_CALIBRATION' || snap.actualSource === 'manual_eod'
                           ? snap.isBourseClosed
                             ? 'دستی (بورس تعطیل)'
-                            : 'ثبت‌شده (دستی)'
+                            : 'کالیبراسیون دستی'
                           : snap.actualSource === 'api'
                             ? snap.isBourseClosed
                               ? 'خودکار (بورس تعطیل)'
                               : 'خودکار (API)'
-                            : 'در انتظار واقعیت'}
+                            : 'در انتظار داده واقعی'}
                       </option>
                     ))}
                   </select>
@@ -1277,6 +1355,16 @@ export const ChannelAnalyticsTab: React.FC<ChannelAnalyticsTabProps> = ({
                                   ·
                                 </span>
                                 <span className={st.cls}>{st.text}</span>
+                                {item.algorithmVersion && (
+                                  <>
+                                    <span className="text-slate-600" aria-hidden="true">
+                                      ·
+                                    </span>
+                                    <span className="text-slate-500 font-mono text-[10px]">
+                                      {item.algorithmVersion}
+                                    </span>
+                                  </>
+                                )}
                                 {item.isContrarianHit && (
                                   <>
                                     <span className="text-slate-600" aria-hidden="true">

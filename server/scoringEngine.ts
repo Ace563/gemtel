@@ -1,13 +1,25 @@
 import { eq, asc } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import * as schema from '../src/db/schema.ts';
+import {
+  SCORING_ALGORITHM_VERSION,
+  getOutboxConfig,
+  isValidTimestamp,
+  normalizeEvaluationStatus,
+  resolveBourseHorizonSchedule,
+  resolveGoldFxHorizonWindow,
+  toTehranDayKey,
+  validateReturnPct,
+  type BackendErrorCategory,
+  type EvaluationStatus,
+} from './phase1Reliability.ts';
 
 export type HorizonType = '24h' | '3d' | '7d';
 
-const HORIZON_CONFIG: Record<HorizonType, { tradingDays: number; weight: number }> = {
-  '24h': { tradingDays: 1, weight: 0.5 },
-  '3d': { tradingDays: 3, weight: 0.3 },
-  '7d': { tradingDays: 7, weight: 0.2 },
+const HORIZON_CONFIG: Record<HorizonType, { tradingDays: number; hours: number; weight: number }> = {
+  '24h': { tradingDays: 1, hours: 24, weight: 0.5 },
+  '3d': { tradingDays: 3, hours: 72, weight: 0.3 },
+  '7d': { tradingDays: 7, hours: 168, weight: 0.2 },
 };
 
 const ASSET_PARAMS = {
@@ -20,184 +32,139 @@ const BAYESIAN_K = 8;
 const PRIOR_NEUTRAL_SCORE = 50;
 const DECAY_LAMBDA = 0.033; // 21-day half-life
 
-const tehranDayFormatter = new Intl.DateTimeFormat('en-CA', {
-  timeZone: 'Asia/Tehran',
-  year: 'numeric',
-  month: '2-digit',
-  day: '2-digit',
-});
-
-function toTehranDayKey(date: Date | string): string {
-  const parsed = new Date(date);
-  if (Number.isNaN(parsed.getTime())) {
-    return tehranDayFormatter.format(new Date());
-  }
-  return tehranDayFormatter.format(parsed);
-}
-
 const clamp = (val: number, min: number, max: number): number =>
   Math.max(min, Math.min(max, val));
 
-interface DailyMarketBucket {
+interface DailyRealizedBucket {
   dayKey: string;
-  hasManualEod: boolean;
-  isBourseClosed: boolean;
+  isBourseConfirmedClosed: boolean;
+  hasValidBourseReturn: boolean;
+  hasStaleBourseOnly: boolean;
+  hasInvalidBourseReturn: boolean;
   tedpixChangePct: number | null;
   equalWeightChangePct: number | null;
+  bourseDataAt: Date | null;
+  hasValidGoldFxReturn: boolean;
+  hasStaleGoldFxOnly: boolean;
+  hasInvalidGoldFxReturn: boolean;
   usdFreeChangePct: number | null;
   gold18kChangePct: number | null;
-  avgBourseScore: number;
-  avgGoldFxScore: number;
-  avgMacroRiskScore: number;
+  goldFxDataAt: Date | null;
 }
 
-/**
- * Aggregate snapshots per Tehran calendar day so multiple 12h reports on the same day
- * never double-multiply that day's realized return.
- */
-function buildDailyMarketTimeline(
+function buildDailyRealizedBuckets(
   sortedSnapshots: (typeof schema.marketSnapshots.$inferSelect)[]
-): DailyMarketBucket[] {
+): Map<string, DailyRealizedBucket> {
   const byDay = new Map<string, (typeof schema.marketSnapshots.$inferSelect)[]>();
 
   for (const snap of sortedSnapshots) {
+    if (!isValidTimestamp(snap.reportTimestamp)) continue;
     const key = toTehranDayKey(snap.reportTimestamp);
     const list = byDay.get(key) ?? [];
     list.push(snap);
     byDay.set(key, list);
   }
 
-  const timeline: DailyMarketBucket[] = [];
+  const buckets = new Map<string, DailyRealizedBucket>();
 
   for (const [dayKey, snaps] of byDay.entries()) {
-    const manualSnaps = snaps.filter(
-      (s) => s.actualSource === 'manual_eod' || s.actualSource === 'api'
-    );
-    const hasManualEod = manualSnaps.length > 0;
+    const manualSnaps = snaps.filter((s) => s.dataOrigin === 'MANUAL_CALIBRATION');
+    const ordered = [...snaps].sort((a, b) => {
+      const aManual = a.dataOrigin === 'MANUAL_CALIBRATION' ? 1 : 0;
+      const bManual = b.dataOrigin === 'MANUAL_CALIBRATION' ? 1 : 0;
+      if (aManual !== bManual) return aManual - bManual;
+      return new Date(a.reportTimestamp).getTime() - new Date(b.reportTimestamp).getTime();
+    });
 
-    const isBourseClosed = hasManualEod
-      ? manualSnaps[manualSnaps.length - 1].isBourseClosed
-      : snaps.every((s) => s.isBourseClosed);
+    const isBourseConfirmedClosed =
+      manualSnaps.length > 0
+        ? manualSnaps[manualSnaps.length - 1].bourseSessionStatus === 'CLOSED' ||
+          manualSnaps[manualSnaps.length - 1].isBourseClosed
+        : snaps.some((s) => s.bourseSessionStatus === 'CLOSED');
 
-    const lastNonNull = (
-      picker: (s: (typeof snaps)[number]) => number | null
-    ): number | null => {
-      for (let i = snaps.length - 1; i >= 0; i--) {
-        const v = picker(snaps[i]);
-        if (v !== null) return v;
+    let tedpixChangePct: number | null = null;
+    let equalWeightChangePct: number | null = null;
+    let bourseDataAt: Date | null = null;
+    let hasStaleBourse = false;
+    let hasInvalidBourse = false;
+
+    let usdFreeChangePct: number | null = null;
+    let gold18kChangePct: number | null = null;
+    let goldFxDataAt: Date | null = null;
+    let hasStaleGoldFx = false;
+    let hasInvalidGoldFx = false;
+
+    for (const s of ordered) {
+      const isManual = s.dataOrigin === 'MANUAL_CALIBRATION';
+
+      // Bourse realized returns — NEVER trust STALE or invalid readings
+      if (!isBourseConfirmedClosed) {
+        const bFresh = isManual
+          ? s.bourseFreshness !== 'STALE'
+          : s.bourseFreshness === 'ACTIVE';
+        const tedRes = validateReturnPct(s.tedpixChangePct, 'bourse');
+        const eqRes = validateReturnPct(s.equalWeightChangePct, 'bourse');
+
+        if (tedRes.kind === 'invalid' || eqRes.kind === 'invalid') {
+          hasInvalidBourse = true;
+        } else if (tedRes.kind === 'valid' || eqRes.kind === 'valid') {
+          if (bFresh) {
+            if (tedRes.kind === 'valid') tedpixChangePct = tedRes.value;
+            if (eqRes.kind === 'valid') equalWeightChangePct = eqRes.value;
+            bourseDataAt = isValidTimestamp(s.bourseDataAt)
+              ? new Date(s.bourseDataAt)
+              : new Date(s.reportTimestamp);
+          } else if (s.bourseFreshness === 'STALE') {
+            hasStaleBourse = true;
+          }
+        }
       }
-      return null;
-    };
 
-    const avg = (picker: (s: (typeof snaps)[number]) => number): number =>
-      snaps.reduce((acc, s) => acc + picker(s), 0) / snaps.length;
+      // Gold/FX realized returns — independent freshness check
+      const gFresh = isManual
+        ? s.goldFxFreshness !== 'STALE'
+        : s.goldFxFreshness === 'ACTIVE';
+      const usdRes = validateReturnPct(s.usdFreeChangePct, 'goldFx');
+      const goldRes = validateReturnPct(s.gold18kChangePct, 'goldFx');
 
-    timeline.push({
+      if (usdRes.kind === 'invalid' || goldRes.kind === 'invalid') {
+        hasInvalidGoldFx = true;
+      } else if (usdRes.kind === 'valid' || goldRes.kind === 'valid') {
+        if (gFresh) {
+          if (usdRes.kind === 'valid') usdFreeChangePct = usdRes.value;
+          if (goldRes.kind === 'valid') gold18kChangePct = goldRes.value;
+          goldFxDataAt = isValidTimestamp(s.goldFxDataAt)
+            ? new Date(s.goldFxDataAt)
+            : new Date(s.reportTimestamp);
+        } else if (s.goldFxFreshness === 'STALE') {
+          hasStaleGoldFx = true;
+        }
+      }
+    }
+
+    const hasValidBourseReturn =
+      !isBourseConfirmedClosed && (tedpixChangePct !== null || equalWeightChangePct !== null);
+    const hasValidGoldFxReturn = usdFreeChangePct !== null || gold18kChangePct !== null;
+
+    buckets.set(dayKey, {
       dayKey,
-      hasManualEod,
-      isBourseClosed,
-      tedpixChangePct: isBourseClosed ? null : lastNonNull((s) => s.tedpixChangePct),
-      equalWeightChangePct: isBourseClosed ? null : lastNonNull((s) => s.equalWeightChangePct),
-      usdFreeChangePct: lastNonNull((s) => s.usdFreeChangePct),
-      gold18kChangePct: lastNonNull((s) => s.gold18kChangePct),
-      avgBourseScore: avg((s) => s.bourseScore),
-      avgGoldFxScore: avg((s) => s.goldFxScore),
-      avgMacroRiskScore: avg((s) => s.macroRiskScore),
+      isBourseConfirmedClosed,
+      hasValidBourseReturn,
+      hasStaleBourseOnly: !hasValidBourseReturn && hasStaleBourse,
+      hasInvalidBourseReturn: !hasValidBourseReturn && hasInvalidBourse,
+      tedpixChangePct,
+      equalWeightChangePct,
+      bourseDataAt,
+      hasValidGoldFxReturn,
+      hasStaleGoldFxOnly: !hasValidGoldFxReturn && hasStaleGoldFx,
+      hasInvalidGoldFxReturn: !hasValidGoldFxReturn && hasInvalidGoldFx,
+      usdFreeChangePct,
+      gold18kChangePct,
+      goldFxDataAt,
     });
   }
 
-  return timeline.sort((a, b) => a.dayKey.localeCompare(b.dayKey));
-}
-
-function computeForwardHorizonOutcome(
-  dailyTimeline: DailyMarketBucket[],
-  reportDayIndex: number,
-  horizon: HorizonType
-): {
-  status: 'evaluated' | 'pending_horizon';
-  hasManualEod: boolean;
-  bourseReturnPct: number | null;
-  goldFxReturnPct: number | null;
-  consensusBoursePct: number | null;
-  consensusGoldFxPct: number | null;
-  consensusMacroShiftPct: number | null;
-} {
-  const { tradingDays } = HORIZON_CONFIG[horizon];
-  const reportDay = dailyTimeline[reportDayIndex];
-  const futureSlice = dailyTimeline.slice(reportDayIndex + 1, reportDayIndex + 1 + tradingDays);
-
-  if (futureSlice.length < tradingDays) {
-    return {
-      status: 'pending_horizon',
-      hasManualEod: false,
-      bourseReturnPct: null,
-      goldFxReturnPct: null,
-      consensusBoursePct: null,
-      consensusGoldFxPct: null,
-      consensusMacroShiftPct: null,
-    };
-  }
-
-  let bourseFactor = 1;
-  let activeBourseRealizedDays = 0;
-  let consensusBourseSum = 0;
-  let activeBourseConsensusDays = 0;
-
-  let goldFxFactor = 1;
-  let activeGoldFxRealizedDays = 0;
-  let consensusGoldFxSum = 0;
-
-  let macroShiftSum = 0;
-  let manualEodDays = 0;
-
-  for (const day of futureSlice) {
-    if (day.hasManualEod) {
-      manualEodDays++;
-    }
-
-    // Bourse only evaluates on non-closed days
-    if (!day.isBourseClosed) {
-      consensusBourseSum += (day.avgBourseScore / 100) * ASSET_PARAMS.bourse.sigmaPct;
-      activeBourseConsensusDays++;
-
-      if (day.tedpixChangePct !== null || day.equalWeightChangePct !== null) {
-        const vals = [day.tedpixChangePct, day.equalWeightChangePct].filter(
-          (v): v is number => v !== null
-        );
-        const dayBoursePct = vals.reduce((a, b) => a + b, 0) / vals.length;
-        bourseFactor *= 1 + dayBoursePct / 100;
-        activeBourseRealizedDays++;
-      }
-    }
-
-    // Gold/FX operates 7 days a week
-    consensusGoldFxSum += (day.avgGoldFxScore / 100) * ASSET_PARAMS.goldFx.sigmaPct;
-    if (day.usdFreeChangePct !== null || day.gold18kChangePct !== null) {
-      const vals = [day.usdFreeChangePct, day.gold18kChangePct].filter(
-        (v): v is number => v !== null
-      );
-      const dayGoldFxPct = vals.reduce((a, b) => a + b, 0) / vals.length;
-      goldFxFactor *= 1 + dayGoldFxPct / 100;
-      activeGoldFxRealizedDays++;
-    }
-
-    // Macro risk shift relative to report day
-    const macroDelta = day.avgMacroRiskScore - reportDay.avgMacroRiskScore;
-    macroShiftSum += (macroDelta / 50) * ASSET_PARAMS.macro.sigmaPct;
-  }
-
-  return {
-    status: 'evaluated',
-    hasManualEod: manualEodDays > 0,
-    bourseReturnPct:
-      activeBourseRealizedDays > 0 ? (bourseFactor - 1) * 100 : null,
-    goldFxReturnPct:
-      activeGoldFxRealizedDays > 0 ? (goldFxFactor - 1) * 100 : null,
-    consensusBoursePct:
-      activeBourseConsensusDays > 0 ? consensusBourseSum / activeBourseConsensusDays : null,
-    consensusGoldFxPct: consensusGoldFxSum / tradingDays,
-    consensusMacroShiftPct: macroShiftSum / tradingDays,
-  };
+  return buckets;
 }
 
 function scoreSingleDomain(
@@ -224,65 +191,8 @@ function scoreSingleDomain(
   return { score: clamp(rawScore, 0, 100), isDirectionalHit };
 }
 
-function evaluateDomainWithFallback(
-  stance: number | null,
-  realizedPct: number | null,
-  consensusPct: number | null,
-  hasManualEod: boolean,
-  params: { deadzonePct: number; sigmaPct: number }
-): {
-  score: number | null;
-  isDirectionalHit: boolean;
-  isContrarianHit: boolean;
-} {
-  if (stance === null) {
-    return { score: null, isDirectionalHit: false, isContrarianHit: false };
-  }
-
-  // When manual EOD is recorded and this market was closed (realizedPct === null),
-  // do NOT fall back to consensus — skip evaluation so Bourse analysts aren't penalized on holidays.
-  if (hasManualEod) {
-    if (realizedPct === null) {
-      return { score: null, isDirectionalHit: false, isContrarianHit: false };
-    }
-
-    const consensusEval =
-      consensusPct !== null ? scoreSingleDomain(stance, consensusPct, params) : null;
-    const realityEval = scoreSingleDomain(stance, realizedPct, params);
-
-    let blended = consensusEval
-      ? 0.75 * realityEval.score + 0.25 * consensusEval.score
-      : realityEval.score;
-
-    const isContrarianHit =
-      consensusPct !== null &&
-      Math.abs(stance) > 0.25 &&
-      Math.abs(consensusPct) > params.deadzonePct &&
-      Math.abs(realizedPct) > params.deadzonePct &&
-      Math.sign(stance) !== Math.sign(consensusPct) &&
-      Math.sign(stance) === Math.sign(realizedPct);
-
-    if (isContrarianHit) {
-      blended = clamp(blended + 5, 0, 100);
-    }
-
-    return {
-      score: blended,
-      isDirectionalHit: realityEval.isDirectionalHit,
-      isContrarianHit,
-    };
-  }
-
-  if (consensusPct !== null) {
-    const consensusEval = scoreSingleDomain(stance, consensusPct, params);
-    return {
-      score: consensusEval.score,
-      isDirectionalHit: consensusEval.isDirectionalHit,
-      isContrarianHit: false,
-    };
-  }
-
-  return { score: null, isDirectionalHit: false, isContrarianHit: false };
+function isValidStance(value: number | null): value is number {
+  return value !== null && Number.isFinite(value) && value >= -1 && value <= 1;
 }
 
 function computePromptWeight(
@@ -298,9 +208,18 @@ function computePromptWeight(
   return { tier: 'verified', weight: Number(weight.toFixed(3)) };
 }
 
+export interface RecalculateScoresOptions {
+  now?: Date;
+  algorithmVersion?: string;
+  maxMissingRetries?: number;
+  incrementRetriesOnMissing?: boolean;
+  forceRecomputeCompleted?: boolean;
+}
+
 export async function recalculateUserChannelScores(
   db: NodePgDatabase<typeof schema>,
-  userId: string
+  userId: string,
+  options?: RecalculateScoresOptions
 ): Promise<void> {
   try {
     const snapshots = await db
@@ -311,12 +230,11 @@ export async function recalculateUserChannelScores(
 
     if (snapshots.length === 0) return;
 
-    const dailyTimeline = buildDailyMarketTimeline(snapshots);
-    const dayIndexByKey = new Map<string, number>();
-    dailyTimeline.forEach((d, idx) => dayIndexByKey.set(d.dayKey, idx));
-
-    const dayKeyByReportId = new Map<string, string>();
-    snapshots.forEach((s) => dayKeyByReportId.set(s.reportId, toTehranDayKey(s.reportTimestamp)));
+    const dailyBuckets = buildDailyRealizedBuckets(snapshots);
+    const confirmedClosedDayKeys = new Set<string>();
+    for (const [dayKey, bucket] of dailyBuckets.entries()) {
+      if (bucket.isBourseConfirmedClosed) confirmedClosedDayKeys.add(dayKey);
+    }
 
     const evaluations = await db
       .select()
@@ -325,7 +243,12 @@ export async function recalculateUserChannelScores(
 
     if (evaluations.length === 0) return;
 
-    const nowDate = new Date();
+    const nowDate = options?.now ?? new Date();
+    const nowMs = nowDate.getTime();
+    const algoVersion = options?.algorithmVersion?.trim() || SCORING_ALGORITHM_VERSION;
+    const maxMissingRetries = options?.maxMissingRetries ?? getOutboxConfig().maxRetries;
+    const incrementRetriesOnMissing = options?.incrementRetriesOnMissing ?? true;
+
     type EvalUpdatePatch = {
       id: number;
       set: Partial<typeof schema.channelEvaluations.$inferInsert>;
@@ -335,98 +258,266 @@ export async function recalculateUserChannelScores(
     const computedEvaluations = evaluations.map((ev) => ({ ...ev }));
 
     for (const ev of computedEvaluations) {
-      const dayKey = dayKeyByReportId.get(ev.reportId);
-      if (!dayKey) continue;
+      const normalizedStatus = normalizeEvaluationStatus(ev.evaluationStatus);
 
-      const dayIdx = dayIndexByKey.get(dayKey);
-      if (dayIdx === undefined) continue;
-
-      const horizon: HorizonType =
-        ev.horizon === '3d' || ev.horizon === '7d' ? ev.horizon : '24h';
-      const hWeight = HORIZON_CONFIG[horizon].weight;
-      const outcome = computeForwardHorizonOutcome(dailyTimeline, dayIdx, horizon);
-
-      if (outcome.status === 'pending_horizon') {
-        if (ev.evaluationStatus !== 'pending_horizon' || ev.horizonWeight !== hWeight) {
-          ev.evaluationStatus = 'pending_horizon';
-          ev.horizonWeight = hWeight;
-          pendingUpdates.push({
-            id: ev.id,
-            set: { evaluationStatus: 'pending_horizon', horizonWeight: hWeight },
-          });
-        }
+      // Protect already-COMPLETED evaluations and MANUAL_CALIBRATION rows so their algorithmVersion
+      // and historical realized metrics are never silently rewritten by newer algorithm versions.
+      if (
+        (normalizedStatus === 'COMPLETED' && !options?.forceRecomputeCompleted) ||
+        ev.dataOrigin === 'MANUAL_CALIBRATION'
+      ) {
         continue;
       }
 
-      const bourseEval = evaluateDomainWithFallback(
-        ev.bourseStance,
-        outcome.bourseReturnPct,
-        outcome.consensusBoursePct,
-        outcome.hasManualEod,
-        ASSET_PARAMS.bourse
-      );
-
-      const goldFxEval = evaluateDomainWithFallback(
-        ev.goldFxStance,
-        outcome.goldFxReturnPct,
-        outcome.consensusGoldFxPct,
-        outcome.hasManualEod,
-        ASSET_PARAMS.goldFx
-      );
-
-      const macroEval =
-        ev.macroStance !== null && outcome.consensusMacroShiftPct !== null
-          ? scoreSingleDomain(ev.macroStance, outcome.consensusMacroShiftPct, ASSET_PARAMS.macro)
-          : { score: null, isDirectionalHit: false };
-
-      if (bourseEval.score === null && goldFxEval.score === null && macroEval.score === null) {
-        ev.evaluationStatus = 'skipped_holiday';
-        ev.realizedBoursePct = outcome.bourseReturnPct;
-        ev.realizedGoldFxPct = outcome.goldFxReturnPct;
+      if (!isValidTimestamp(ev.reportTimestamp)) {
+        ev.evaluationStatus = 'INVALID';
+        ev.lastErrorCategory = 'SCORING_ERROR';
         pendingUpdates.push({
           id: ev.id,
           set: {
-            evaluationStatus: 'skipped_holiday',
-            horizonWeight: hWeight,
-            realizedBoursePct: outcome.bourseReturnPct,
-            realizedGoldFxPct: outcome.goldFxReturnPct,
+            evaluationStatus: 'INVALID',
+            lastErrorCategory: 'SCORING_ERROR',
           },
         });
         continue;
       }
 
-      const validScores = [bourseEval.score, goldFxEval.score].filter(
+      // Check for invalid stance bounds
+      const invalidBourseStance = ev.bourseStance !== null && !isValidStance(ev.bourseStance);
+      const invalidGoldStance = ev.goldFxStance !== null && !isValidStance(ev.goldFxStance);
+      const invalidMacroStance = ev.macroStance !== null && !isValidStance(ev.macroStance);
+      if (invalidBourseStance || invalidGoldStance || invalidMacroStance) {
+        ev.evaluationStatus = 'INVALID';
+        ev.lastErrorCategory = 'SCORING_ERROR';
+        pendingUpdates.push({
+          id: ev.id,
+          set: {
+            evaluationStatus: 'INVALID',
+            lastErrorCategory: 'SCORING_ERROR',
+          },
+        });
+        continue;
+      }
+
+      const reportTs = new Date(ev.reportTimestamp);
+      const horizon: HorizonType =
+        ev.horizon === '3d' || ev.horizon === '7d' ? ev.horizon : '24h';
+      const hCfg = HORIZON_CONFIG[horizon];
+      const hWeight = hCfg.weight;
+
+      const bourseSchedule = resolveBourseHorizonSchedule(reportTs, hCfg.tradingDays, {
+        confirmedClosedDayKeys,
+      });
+      const goldWindow = resolveGoldFxHorizonWindow(reportTs, hCfg.hours);
+
+      const hasBourseStance = ev.bourseStance !== null;
+      const hasGoldFxStance = ev.goldFxStance !== null;
+
+      // Determine whether each applicable domain's target window has completed
+      const bourseWindowReady = nowMs >= bourseSchedule.targetSessionEndAt.getTime();
+      const goldWindowReady = nowMs >= goldWindow.targetEndAt.getTime();
+
+      const anyApplicableWindowReady =
+        (hasBourseStance && bourseWindowReady) || (hasGoldFxStance && goldWindowReady);
+
+      const evalStartedAt = reportTs;
+      const baselinePriceAt = hasBourseStance
+        ? bourseSchedule.baselinePriceAt
+        : goldWindow.baselinePriceAt;
+      const targetPriceAt = hasBourseStance
+        ? bourseSchedule.targetSessionEndAt
+        : goldWindow.targetEndAt;
+
+      if (!anyApplicableWindowReady) {
+        const nextStatus: EvaluationStatus = 'PENDING';
+        if (
+          ev.evaluationStatus !== nextStatus ||
+          ev.horizonWeight !== hWeight ||
+          !ev.baselinePriceAt ||
+          !ev.targetPriceAt
+        ) {
+          ev.evaluationStatus = nextStatus;
+          ev.horizonWeight = hWeight;
+          ev.evaluationStartedAt = evalStartedAt;
+          ev.baselinePriceAt = baselinePriceAt;
+          ev.targetPriceAt = targetPriceAt;
+          pendingUpdates.push({
+            id: ev.id,
+            set: {
+              evaluationStatus: nextStatus,
+              horizonWeight: hWeight,
+              evaluationStartedAt: evalStartedAt,
+              baselinePriceAt,
+              targetPriceAt,
+            },
+          });
+        }
+        continue;
+      }
+
+      // Compute realized Bourse return strictly from real, fresh, non-closed scheduled sessions
+      let bourseReturnPct: number | null = null;
+      let bourseHasInvalid = false;
+      if (hasBourseStance && bourseWindowReady) {
+        let factor = 1;
+        let usedDays = 0;
+        for (const dayKey of bourseSchedule.sessionDayKeys) {
+          const bucket = dailyBuckets.get(dayKey);
+          if (!bucket) continue;
+          if (bucket.hasInvalidBourseReturn) {
+            bourseHasInvalid = true;
+            continue;
+          }
+          if (!bucket.hasValidBourseReturn) continue;
+          const vals = [bucket.tedpixChangePct, bucket.equalWeightChangePct].filter(
+            (v): v is number => v !== null
+          );
+          if (vals.length === 0) continue;
+          const dayPct = vals.reduce((a, b) => a + b, 0) / vals.length;
+          factor *= 1 + dayPct / 100;
+          usedDays++;
+        }
+        if (usedDays === bourseSchedule.sessionDayKeys.length && usedDays > 0) {
+          bourseReturnPct = Number(((factor - 1) * 100).toFixed(4));
+        }
+      }
+
+      // Compute realized Gold/FX return strictly from real, fresh snapshots inside the horizon window
+      let goldFxReturnPct: number | null = null;
+      let goldFxHasInvalid = false;
+      if (hasGoldFxStance && goldWindowReady) {
+        const startDayKey = toTehranDayKey(goldWindow.baselinePriceAt);
+        const endDayKey = toTehranDayKey(goldWindow.targetEndAt);
+        let factor = 1;
+        let usedDays = 0;
+
+        const matchingDays = [...dailyBuckets.values()]
+          .filter((b) => b.dayKey > startDayKey && b.dayKey <= endDayKey)
+          .sort((a, b) => a.dayKey.localeCompare(b.dayKey));
+
+        for (const bucket of matchingDays) {
+          if (bucket.hasInvalidGoldFxReturn) {
+            goldFxHasInvalid = true;
+            continue;
+          }
+          if (!bucket.hasValidGoldFxReturn) continue;
+          const vals = [bucket.usdFreeChangePct, bucket.gold18kChangePct].filter(
+            (v): v is number => v !== null
+          );
+          if (vals.length === 0) continue;
+          const dayPct = vals.reduce((a, b) => a + b, 0) / vals.length;
+          factor *= 1 + dayPct / 100;
+          usedDays++;
+        }
+
+        if (usedDays > 0) {
+          goldFxReturnPct = Number(((factor - 1) * 100).toFixed(4));
+        }
+      }
+
+      // NO consensus fallback scoring — only score domains with genuine non-stale market returns
+      const bourseEval =
+        hasBourseStance && bourseReturnPct !== null
+          ? scoreSingleDomain(ev.bourseStance!, bourseReturnPct, ASSET_PARAMS.bourse)
+          : null;
+
+      const goldFxEval =
+        hasGoldFxStance && goldFxReturnPct !== null
+          ? scoreSingleDomain(ev.goldFxStance!, goldFxReturnPct, ASSET_PARAMS.goldFx)
+          : null;
+
+      if (!bourseEval && !goldFxEval) {
+        // Explicit invalid market return when no valid fallback exists
+        if (bourseHasInvalid || goldFxHasInvalid) {
+          ev.evaluationStatus = 'INVALID';
+          ev.lastErrorCategory = 'SCORING_ERROR';
+          pendingUpdates.push({
+            id: ev.id,
+            set: {
+              evaluationStatus: 'INVALID',
+              horizonWeight: hWeight,
+              lastErrorCategory: 'SCORING_ERROR',
+              evaluationStartedAt: evalStartedAt,
+              baselinePriceAt,
+              targetPriceAt,
+            },
+          });
+          continue;
+        }
+
+        // Wait for real data: stay retryable PENDING until retry exhaustion, then MISSING_DATA
+        const nextRetryCount = incrementRetriesOnMissing
+          ? (ev.retryCount ?? 0) + 1
+          : (ev.retryCount ?? 0);
+        const exhausted = nextRetryCount >= maxMissingRetries;
+        const nextStatus: EvaluationStatus = exhausted ? 'MISSING_DATA' : 'PENDING';
+        const errCat: BackendErrorCategory = 'MARKET_FEED_ERROR';
+
+        ev.evaluationStatus = nextStatus;
+        ev.retryCount = nextRetryCount;
+        ev.lastErrorCategory = errCat;
+        ev.horizonWeight = hWeight;
+        ev.evaluationStartedAt = evalStartedAt;
+        ev.baselinePriceAt = baselinePriceAt;
+        ev.targetPriceAt = targetPriceAt;
+
+        pendingUpdates.push({
+          id: ev.id,
+          set: {
+            evaluationStatus: nextStatus,
+            retryCount: nextRetryCount,
+            lastErrorCategory: errCat,
+            horizonWeight: hWeight,
+            realizedBoursePct: bourseReturnPct,
+            realizedGoldFxPct: goldFxReturnPct,
+            evaluationStartedAt: evalStartedAt,
+            baselinePriceAt,
+            targetPriceAt,
+          },
+        });
+        continue;
+      }
+
+      const validScores = [bourseEval?.score ?? null, goldFxEval?.score ?? null].filter(
         (s): s is number => s !== null
       );
       const periodAccuracyScore =
         validScores.length > 0
           ? validScores.reduce((a, b) => a + b, 0) / validScores.length
-          : macroEval.score;
+          : null;
 
-      const isContrarian = bourseEval.isContrarianHit || goldFxEval.isContrarianHit;
-
-      ev.evaluationStatus = 'evaluated';
+      ev.evaluationStatus = 'COMPLETED';
+      ev.algorithmVersion = algoVersion;
+      ev.lastErrorCategory = null;
       ev.horizonWeight = hWeight;
-      ev.realizedBoursePct = outcome.bourseReturnPct;
-      ev.realizedGoldFxPct = outcome.goldFxReturnPct;
-      ev.boursePeriodScore = bourseEval.score;
-      ev.goldFxPeriodScore = goldFxEval.score;
-      ev.macroPeriodScore = macroEval.score;
+      ev.realizedBoursePct = bourseReturnPct;
+      ev.realizedGoldFxPct = goldFxReturnPct;
+      ev.boursePeriodScore = bourseEval?.score ?? null;
+      ev.goldFxPeriodScore = goldFxEval?.score ?? null;
+      ev.macroPeriodScore = null; // No real numeric macro benchmark in Phase 1 (no consensus fallback)
       ev.periodAccuracyScore = periodAccuracyScore;
-      ev.isContrarianHit = isContrarian;
+      ev.isContrarianHit = false;
+      ev.evaluationStartedAt = evalStartedAt;
+      ev.baselinePriceAt = baselinePriceAt;
+      ev.targetPriceAt = targetPriceAt;
 
       pendingUpdates.push({
         id: ev.id,
         set: {
-          evaluationStatus: 'evaluated',
+          evaluationStatus: 'COMPLETED',
+          algorithmVersion: algoVersion,
+          lastErrorCategory: null,
           horizonWeight: hWeight,
-          realizedBoursePct: outcome.bourseReturnPct,
-          realizedGoldFxPct: outcome.goldFxReturnPct,
-          boursePeriodScore: bourseEval.score,
-          goldFxPeriodScore: goldFxEval.score,
-          macroPeriodScore: macroEval.score,
+          realizedBoursePct: bourseReturnPct,
+          realizedGoldFxPct: goldFxReturnPct,
+          boursePeriodScore: bourseEval?.score ?? null,
+          goldFxPeriodScore: goldFxEval?.score ?? null,
+          macroPeriodScore: null,
           periodAccuracyScore,
-          isContrarianHit: isContrarian,
+          isContrarianHit: false,
+          evaluationStartedAt: evalStartedAt,
+          baselinePriceAt,
+          targetPriceAt,
           evaluatedAt: nowDate,
         },
       });
@@ -447,7 +538,6 @@ export async function recalculateUserChannelScores(
       byChannel.set(ev.channelId, list);
     }
 
-    const nowMs = nowDate.getTime();
     const scoreUpserts: (typeof schema.channelScores.$inferInsert)[] = [];
 
     for (const [channelId, rows] of byChannel.entries()) {
@@ -456,7 +546,9 @@ export async function recalculateUserChannelScores(
       );
       const latestTitle = rows[rows.length - 1].channelTitle;
       const activeRows = rows.filter(
-        (r) => r.evaluationStatus === 'evaluated' && r.periodAccuracyScore !== null
+        (r) =>
+          normalizeEvaluationStatus(r.evaluationStatus) === 'COMPLETED' &&
+          r.periodAccuracyScore !== null
       );
 
       let overallWeightedSum = 0;
@@ -595,17 +687,11 @@ export async function recalculateUserChannelScores(
     }
 
     await db.transaction(async (tx) => {
-      const CHUNK_SIZE = 50;
-      for (let i = 0; i < pendingUpdates.length; i += CHUNK_SIZE) {
-        const chunk = pendingUpdates.slice(i, i + CHUNK_SIZE);
-        await Promise.all(
-          chunk.map((item) =>
-            tx
-              .update(schema.channelEvaluations)
-              .set(item.set)
-              .where(eq(schema.channelEvaluations.id, item.id))
-          )
-        );
+      for (const item of pendingUpdates) {
+        await tx
+          .update(schema.channelEvaluations)
+          .set(item.set)
+          .where(eq(schema.channelEvaluations.id, item.id));
       }
 
       for (const row of scoreUpserts) {

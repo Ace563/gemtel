@@ -18,6 +18,8 @@ import {
   Globe,
   Briefcase,
   MessageSquare,
+  Building2,
+  CandlestickChart,
 } from 'lucide-react';
 import type {
   AutoScheduleConfig,
@@ -45,6 +47,10 @@ import { SchedulerPanel } from './components/SchedulerPanel';
 import { EvidenceDrawer, type EvidenceDrawerPayload } from './components/EvidenceDrawer';
 import { ChannelAnalyticsTab } from './components/ChannelAnalyticsTab';
 import { AnalystChatTab } from './components/AnalystChatTab';
+import { CodalTab } from './components/CodalTab';
+import { SymbolExplorerTab } from './components/SymbolExplorerTab';
+import { MigrationPanel } from './components/MigrationPanel';
+import { BrsApiEodPanel } from './components/BrsApiEodPanel';
 import {
   auth,
   onAuthStateChanged,
@@ -57,6 +63,8 @@ type ActiveTab =
   | 'reports'
   | 'assistant'
   | 'analytics'
+  | 'symbols'
+  | 'codal'
   | 'paper'
   | 'messages'
   | 'channels'
@@ -68,6 +76,8 @@ const TAB_LABELS: Record<ActiveTab, string> = {
   reports: 'گزارش‌های تحلیلی',
   assistant: 'دستیار تحلیلی و ویس',
   analytics: 'تحلیل و امتیاز کانال‌ها',
+  symbols: 'نمادها و نمودار',
+  codal: 'کدال رسمی',
   paper: 'سبد آزمایشی',
   messages: 'پیام‌های تلگرام',
   channels: 'کانال‌های تلگرام',
@@ -103,6 +113,11 @@ export default function App() {
   const [isManualModalOpen, setIsManualModalOpen] = useState(false);
   const [evidencePayload, setEvidencePayload] = useState<EvidenceDrawerPayload | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [firestoreQuotaBanner, setFirestoreQuotaBanner] = useState<{
+    message: string;
+    upgradeUrl?: string;
+  } | null>(null);
+  const quotaBlockedRef = useRef(false);
   const catchupTriggeredUidRef = useRef<string | null>(null);
 
   const [authReady, setAuthReady] = useState(false);
@@ -179,28 +194,54 @@ export default function App() {
         jobData,
         autoData,
       ] = await Promise.all([
-        msgRes.json(),
-        chRes.json(),
-        repRes.json(),
-        statRes.json(),
-        webSrcRes.json(),
-        webArtRes.json(),
-        ytChRes.json(),
-        ytVidRes.json(),
-        jobRes.json(),
-        autoRes.json(),
+        msgRes.json().catch(() => ({})),
+        chRes.json().catch(() => ({})),
+        repRes.json().catch(() => ({})),
+        statRes.json().catch(() => ({})),
+        webSrcRes.json().catch(() => ({})),
+        webArtRes.json().catch(() => ({})),
+        ytChRes.json().catch(() => ({})),
+        ytVidRes.json().catch(() => ({})),
+        jobRes.json().catch(() => ({})),
+        autoRes.json().catch(() => ({})),
       ]);
 
-      if (msgData.messages) setMessages(msgData.messages);
-      if (chData.channels) setChannels(chData.channels);
-      if (repData.reports) setReports(repData.reports);
+      const allPayloads = [
+        msgData,
+        chData,
+        repData,
+        statData,
+        webSrcData,
+        webArtData,
+        ytChData,
+        ytVidData,
+        jobData,
+        autoData,
+      ];
+      const quotaPayload = allPayloads.find((d) => d?.code === 'FIRESTORE_QUOTA_EXCEEDED');
+      if (quotaPayload || responses.some((r) => r.status === 429)) {
+        quotaBlockedRef.current = true;
+        setFirestoreQuotaBanner({
+          message:
+            quotaPayload?.error ||
+            'سهمیه خواندن روزانه Firestore به سقف مجاز رسیده است (بازنشانی در نیمه‌شب به وقت اقیانوس آرام / Midnight Pacific).',
+          upgradeUrl: typeof quotaPayload?.upgradeUrl === 'string' ? quotaPayload.upgradeUrl : undefined,
+        });
+      } else {
+        quotaBlockedRef.current = false;
+        setFirestoreQuotaBanner(null);
+      }
+
+      if (msgData?.messages) setMessages(msgData.messages);
+      if (chData?.channels) setChannels(chData.channels);
+      if (repData?.reports) setReports(repData.reports);
       if (statData && !statData.error) setStats(statData);
-      if (webSrcData.sources) setWebSources(webSrcData.sources);
-      if (webArtData.articles) setWebArticles(webArtData.articles);
-      if (ytChData.channels) setYtChannels(ytChData.channels);
-      if (ytVidData.videos) setYtVideos(ytVidData.videos);
-      if (jobData.jobState) setJobState(jobData.jobState);
-      if (autoData.overview) setAutoOverview(autoData.overview);
+      if (webSrcData?.sources) setWebSources(webSrcData.sources);
+      if (webArtData?.articles) setWebArticles(webArtData.articles);
+      if (ytChData?.channels) setYtChannels(ytChData.channels);
+      if (ytVidData?.videos) setYtVideos(ytVidData.videos);
+      if (jobData?.jobState) setJobState(jobData.jobState);
+      if (autoData?.overview) setAutoOverview(autoData.overview);
     } catch (err) {
       console.error('Error fetching dashboard data:', err);
     } finally {
@@ -227,9 +268,10 @@ export default function App() {
       fetchData();
 
       const runCatchupCycle = async (announceIfOnlyEmptySync = false) => {
+        if (quotaBlockedRef.current) return;
         try {
           const res = await authFetch('/api/jobs/auto/catchup', { method: 'POST' });
-          if (res.status === 403) return;
+          if (res.status === 403 || res.status === 429) return;
           const data = await res.json();
           if (data?.overview) setAutoOverview(data.overview);
           const executed = Array.isArray(data?.executed) ? data.executed : [];
@@ -735,6 +777,29 @@ export default function App() {
     }
   };
 
+  const handleVerifyReportWithCodal = async (reportId: string): Promise<void> => {
+    try {
+      const res = await authFetch(`/api/codal/verify-report/${encodeURIComponent(reportId)}`, {
+        method: 'POST',
+      });
+      const rawText = await res.text();
+      let data: any = null;
+      try {
+        data = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        data = null;
+      }
+      if (!res.ok || !data?.success || !data?.report) {
+        showToast(data?.error || 'راستی‌آزمایی گزارش با کدال ناموفق بود.');
+        return;
+      }
+      setReports((prev) => prev.map((r) => (r.id === data.report.id ? data.report : r)));
+      showToast(data.message || 'راستی‌آزمایی با کدال انجام شد.');
+    } catch {
+      showToast('خطا در ارتباط با سرور هنگام راستی‌آزمایی با کدال.');
+    }
+  };
+
   const handleRunScheduled12hJob = async () => {
     setRunningScheduledJob(true);
     try {
@@ -923,7 +988,7 @@ export default function App() {
             </div>
             <h1 className="text-xl font-bold text-white">TeleMarket AI</h1>
             <p className="text-xs text-slate-400 leading-relaxed">
-              تمامی کانال‌ها، پیام‌های تلگرام، گزارش‌های تحلیلی جمینای و وضعیت زمان‌بندی در فضای ابری اختصاصی شما در Cloud Firestore ذخیره می‌شوند. برای دسترسی به داشبورد با حساب گوگل وارد شوید.
+              تمامی کانال‌ها، پیام‌های تلگرام، گزارش‌های تحلیلی جمینای و تاریخچه نمادها در پایگاه داده اختصاصی Cloud SQL (PostgreSQL) ذخیره می‌شوند. ورود و احراز هویت با حساب گوگل (Firebase Auth) انجام می‌شود.
             </p>
           </div>
 
@@ -1007,6 +1072,8 @@ export default function App() {
     { id: 'reports', label: 'گزارش‌های تحلیلی', count: reports.length, Icon: Sparkles },
     { id: 'assistant', label: 'دستیار تحلیلی و ویس', Icon: MessageSquare },
     { id: 'analytics', label: 'تحلیل و امتیاز کانال‌ها', Icon: Award },
+    { id: 'symbols', label: 'نمادها و نمودار', Icon: CandlestickChart },
+    { id: 'codal', label: 'کدال رسمی', Icon: Building2 },
     { id: 'paper', label: 'سبد آزمایشی', Icon: Briefcase },
     { id: 'messages', label: 'پیام‌های تلگرام', count: messages.length, Icon: Activity },
     { id: 'channels', label: 'کانال‌های تلگرام', count: channels.length, Icon: Radio },
@@ -1204,6 +1271,42 @@ export default function App() {
 
         {/* Main Viewport */}
         <main className="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6 space-y-6">
+          {firestoreQuotaBanner && (
+            <div className="bg-amber-950/35 border border-amber-700/70 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="flex items-start gap-3 min-w-0">
+                <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+                <div className="space-y-1 text-xs leading-relaxed">
+                  <div className="font-semibold text-amber-200">
+                    سقف سهمیه خواندن رایگان روزانه Firestore پر شده است
+                  </div>
+                  <p className="text-amber-100/80">{firestoreQuotaBanner.message}</p>
+                  <p className="text-slate-300">
+                    بخش‌های متصل به PostgreSQL و BrsApi.ir (کدال، شاخص‌ها، معاملات کاغذی، تحلیل کانال‌ها، چت‌بات و زمان‌بند) همچنان فعال هستند.
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                {firestoreQuotaBanner.upgradeUrl && (
+                  <a
+                    href={firestoreQuotaBanner.upgradeUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold transition-colors whitespace-nowrap"
+                  >
+                    مشاهده / ارتقای سهمیه
+                  </a>
+                )}
+                <button
+                  type="button"
+                  onClick={() => fetchData()}
+                  className="px-3 py-1.5 rounded-lg border border-amber-600/60 text-amber-200 hover:bg-amber-900/40 text-xs font-medium transition-colors whitespace-nowrap"
+                >
+                  تلاش مجدد
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* 4-Column KPI Summary Strip */}
           <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             <div className="bg-[#111827] border border-slate-800 rounded-xl p-4 space-y-1.5">
@@ -1315,6 +1418,7 @@ export default function App() {
               reportError={reportError}
               onInspectEvidence={setEvidencePayload}
               onCompareWithMarket={handleCompareReportWithMarket}
+              onVerifyReportWithCodal={handleVerifyReportWithCodal}
             />
           )}
 
@@ -1329,6 +1433,14 @@ export default function App() {
 
           {activeTab === 'analytics' && (
             <ChannelAnalyticsTab authFetch={authFetch} onToast={showToast} />
+          )}
+
+          {activeTab === 'symbols' && (
+            <SymbolExplorerTab authFetch={authFetch} onToast={showToast} />
+          )}
+
+          {activeTab === 'codal' && (
+            <CodalTab authFetch={authFetch} onToast={showToast} />
           )}
 
           {activeTab === 'paper' && (
@@ -1391,19 +1503,27 @@ export default function App() {
           )}
 
           {activeTab === 'scheduler' && (
-            <SchedulerPanel
-              jobState={jobState}
-              autoOverview={autoOverview}
-              currentUserUid={firebaseUser?.uid || ''}
-              loading={loading}
-              running={runningScheduledJob}
-              runningScheduleType={runningScheduleType}
-              savingConfig={savingAutoConfig}
-              onRunNow={handleRunScheduled12hJob}
-              onRunAutoSchedule={handleRunAutoSchedule}
-              onSaveAutoConfig={handleSaveAutoConfig}
-              onRefreshState={handleRefreshJobState}
-            />
+            <div className="space-y-6">
+              <MigrationPanel
+                authFetch={authFetch}
+                onToast={showToast}
+                onMigrated={fetchData}
+              />
+              <BrsApiEodPanel authFetch={authFetch} onToast={showToast} />
+              <SchedulerPanel
+                jobState={jobState}
+                autoOverview={autoOverview}
+                currentUserUid={firebaseUser?.uid || ''}
+                loading={loading}
+                running={runningScheduledJob}
+                runningScheduleType={runningScheduleType}
+                savingConfig={savingAutoConfig}
+                onRunNow={handleRunScheduled12hJob}
+                onRunAutoSchedule={handleRunAutoSchedule}
+                onSaveAutoConfig={handleSaveAutoConfig}
+                onRefreshState={handleRefreshJobState}
+              />
+            </div>
           )}
         </main>
       </div>

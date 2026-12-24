@@ -383,6 +383,103 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    // Validation Blueprint: SqlOutboxItem
+    function isValidSqlOutbox(data) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'reportId', 'status', 'retryCount',
+          'maxRetries', 'nextRetryAtMs', 'leaseUntilMs',
+          'payloadJson', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'reportId', 'status', 'retryCount',
+          'maxRetries', 'nextRetryAtMs', 'leaseOwner', 'leaseUntilMs',
+          'lastErrorCategory', 'lastErrorMessage', 'payloadJson',
+          'syncedAt', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128 && data.id.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId == request.auth.uid
+        && data.reportId is string && data.reportId.size() >= 1 && data.reportId.size() <= 128 && data.reportId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.status is string && data.status.size() <= 16 && (data.status in ['PENDING', 'PROCESSING', 'SYNCED', 'DEAD_LETTER'])
+        && data.retryCount is int && data.retryCount >= 0 && data.retryCount <= 100
+        && data.maxRetries is int && data.maxRetries >= 1 && data.maxRetries <= 20
+        && data.nextRetryAtMs is int && data.nextRetryAtMs >= 0
+        && (!('leaseOwner' in data) || (data.leaseOwner is string && data.leaseOwner.size() <= 128))
+        && data.leaseUntilMs is int && data.leaseUntilMs >= 0
+        && (!('lastErrorCategory' in data) || (data.lastErrorCategory is string && data.lastErrorCategory.size() <= 32 && (data.lastErrorCategory in ['DB_ERROR', 'MARKET_FEED_ERROR', 'SCORING_ERROR'])))
+        && (!('lastErrorMessage' in data) || (data.lastErrorMessage is string && data.lastErrorMessage.size() <= 500))
+        && data.payloadJson is string && data.payloadJson.size() >= 2 && data.payloadJson.size() <= 60000
+        && (!('syncedAt' in data) || (data.syncedAt is string && data.syncedAt.size() <= 64))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: CodalWatchSymbol
+    function isValidCodalWatchSymbol(data) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'symbol', 'source', 'enabled',
+          'lastSyncStatus', 'lettersCount', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'symbol', 'companyName', 'source', 'enabled',
+          'lastSyncedAt', 'lastSyncStatus', 'lastError', 'lettersCount',
+          'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128 && data.id.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId == request.auth.uid
+        && data.symbol is string && data.symbol.size() >= 1 && data.symbol.size() <= 40
+        && (!('companyName' in data) || (data.companyName is string && data.companyName.size() <= 200))
+        && data.source is string && data.source.size() <= 32 && (data.source in ['manual', 'auto_channel', 'paper_portfolio'])
+        && data.enabled is bool
+        && (!('lastSyncedAt' in data) || (data.lastSyncedAt is string && data.lastSyncedAt.size() <= 64))
+        && data.lastSyncStatus is string && data.lastSyncStatus.size() <= 24 && (data.lastSyncStatus in ['idle', 'success', 'unavailable', 'error'])
+        && (!('lastError' in data) || (data.lastError is string && data.lastError.size() <= 400))
+        && data.lettersCount is int && data.lettersCount >= 0 && data.lettersCount <= 100000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: CodalLetterDoc
+    function isValidCodalLetterDoc(data) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'tracingNo', 'symbol', 'title', 'category',
+          'isAudited', 'hasPdf', 'hasExcel', 'codalUrl',
+          'dataOrigin', 'freshness', 'fetchedAt', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'tracingNo', 'symbol', 'companyName', 'title',
+          'letterCode', 'category', 'disclosureGroup', 'publishedAtJalali',
+          'publishedAtIso', 'isAudited', 'hasPdf', 'hasExcel', 'codalUrl',
+          'pdfUrl', 'excelUrl', 'dataOrigin', 'freshness', 'fetchedAt',
+          'aiSummary', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128 && data.id.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId == request.auth.uid
+        && data.tracingNo is int && data.tracingNo >= 1
+        && data.symbol is string && data.symbol.size() >= 1 && data.symbol.size() <= 40
+        && (!('companyName' in data) || (data.companyName is string && data.companyName.size() <= 200))
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 500
+        && (!('letterCode' in data) || (data.letterCode is string && data.letterCode.size() <= 24))
+        && data.category is string && data.category.size() <= 32 && (data.category in ['material_disclosure', 'monthly_activity', 'financial_statement', 'assembly_capital'])
+        && (!('disclosureGroup' in data) || (data.disclosureGroup is string && data.disclosureGroup.size() <= 4 && (data.disclosureGroup in ['A', 'B'])))
+        && (!('publishedAtJalali' in data) || (data.publishedAtJalali is string && data.publishedAtJalali.size() <= 64))
+        && (!('publishedAtIso' in data) || (data.publishedAtIso is string && data.publishedAtIso.size() <= 64))
+        && data.isAudited is bool
+        && data.hasPdf is bool
+        && data.hasExcel is bool
+        && data.codalUrl is string && data.codalUrl.size() >= 12 && data.codalUrl.size() <= 512
+        && (!('pdfUrl' in data) || (data.pdfUrl is string && data.pdfUrl.size() <= 512))
+        && (!('excelUrl' in data) || (data.excelUrl is string && data.excelUrl.size() <= 512))
+        && data.dataOrigin is string && data.dataOrigin.size() <= 24 && (data.dataOrigin in ['AUTOMATIC', 'MANUAL_CALIBRATION'])
+        && data.freshness is string && data.freshness.size() <= 16 && (data.freshness in ['ACTIVE', 'STALE', 'UNAVAILABLE'])
+        && data.fetchedAt is string && data.fetchedAt.size() >= 10 && data.fetchedAt.size() <= 64
+        && (!('aiSummary' in data) || (data.aiSummary is string && data.aiSummary.size() <= 3500))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // Collection: /users/{userId}
     match /users/{userId} {
       allow get: if isOwner(userId) && isValidId(userId) && (resource == null || existing().uid == request.auth.uid);
@@ -687,6 +784,121 @@ service cloud.firestore {
           ])
           && parentUserExists(userId);
         allow delete: if isOwner(userId) && isValidId(userId) && isValidId(articleId) && existing().ownerId == request.auth.uid && parentUserExists(userId);
+      }
+
+      // Subcollection: /users/{userId}/sql_outbox/{outboxId}
+      match /sql_outbox/{outboxId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(outboxId) && (resource == null || existing().ownerId == request.auth.uid) && parentUserExists(userId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(outboxId)
+          && isValidSqlOutbox(incoming())
+          && incoming().id == outboxId
+          && incoming().ownerId == userId
+          && incoming().status == 'PENDING'
+          && incoming().retryCount == 0
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId)
+          && existsAfter(/databases/$(database)/documents/users/$(userId)/reports/$(incoming().reportId));
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(outboxId)
+          && isValidSqlOutbox(incoming())
+          && existing().status != 'SYNCED'
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().reportId == existing().reportId
+          && incoming().payloadJson == existing().payloadJson
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            (
+              incoming().status == 'PROCESSING'
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'leaseOwner', 'leaseUntilMs', 'updatedAt'])
+            )
+            ||
+            (
+              incoming().status == 'SYNCED'
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'leaseOwner', 'leaseUntilMs', 'syncedAt', 'lastErrorCategory', 'lastErrorMessage', 'updatedAt'])
+            )
+            ||
+            (
+              incoming().status in ['PENDING', 'DEAD_LETTER']
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'retryCount', 'nextRetryAtMs', 'leaseOwner', 'leaseUntilMs', 'lastErrorCategory', 'lastErrorMessage', 'updatedAt'])
+            )
+          )
+          && parentUserExists(userId);
+        allow delete: if false;
+      }
+
+      // Subcollection: /users/{userId}/codal_watchlist/{symbolId}
+      match /codal_watchlist/{symbolId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(symbolId) && (resource == null || existing().ownerId == request.auth.uid) && parentUserExists(userId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(symbolId)
+          && isValidCodalWatchSymbol(incoming())
+          && incoming().id == symbolId
+          && incoming().ownerId == userId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(symbolId)
+          && isValidCodalWatchSymbol(incoming())
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().symbol == existing().symbol
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'companyName', 'enabled', 'lastSyncedAt', 'lastSyncStatus',
+            'lastError', 'lettersCount', 'updatedAt'
+          ])
+          && parentUserExists(userId);
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(symbolId) && existing().ownerId == request.auth.uid && parentUserExists(userId);
+      }
+
+      // Subcollection: /users/{userId}/codal_letters/{letterId}
+      match /codal_letters/{letterId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(letterId) && (resource == null || existing().ownerId == request.auth.uid) && parentUserExists(userId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(letterId)
+          && isValidCodalLetterDoc(incoming())
+          && incoming().id == letterId
+          && incoming().ownerId == userId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(letterId)
+          && isValidCodalLetterDoc(incoming())
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().tracingNo == existing().tracingNo
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'companyName', 'title', 'letterCode', 'category', 'disclosureGroup',
+              'publishedAtJalali', 'publishedAtIso', 'isAudited', 'hasPdf',
+              'hasExcel', 'codalUrl', 'pdfUrl', 'excelUrl', 'freshness',
+              'fetchedAt', 'updatedAt'
+            ])
+            ||
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'aiSummary', 'updatedAt'
+            ])
+          )
+          && parentUserExists(userId);
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(letterId) && existing().ownerId == request.auth.uid && parentUserExists(userId);
       }
     }
   }
